@@ -1,19 +1,20 @@
-const mongoose = require("mongoose");
+const prisma = require("../lib/prisma");
 const logger = require("./logger.config");
+const { ensureBucket } = require("../lib/storage");
 
+/** Connects PostgreSQL (Prisma) and makes sure the MinIO bucket exists. Exits if either is unreachable. */
 const dbConnection = async () => {
   try {
-    // Check if MONGODB_URL is defined
-    if (!process.env.MONGODB_URL) {
-      console.log("MONGODB_URL is not defined in .env file");
-      process.exit(1);
-    }
-    const conn = await mongoose.connect(process.env.MONGODB_URL);
-    console.log(`✅ Database Connected With ${conn.connection.host}!`);
-    logger.info(`✅ Database Connected With ${conn.connection.host}!`);
+    await prisma.$connect();
+    logger.info("✅ PostgreSQL connected");
+    console.log("✅ PostgreSQL connected");
+    await ensureBucket();
+    console.log("✅ MinIO bucket ready");
   } catch (error) {
-    console.log(`❌ Database Connection Failed! Error: ${error}`);
-    logger.error(`❌ Database Connection Failed! Error: ${error}`);
+    console.log(`❌ Startup failed: ${error}`);
+    logger.error(`❌ Startup failed: ${error}`);
+    process.exit(1);
   }
 };
+
 module.exports = dbConnection;

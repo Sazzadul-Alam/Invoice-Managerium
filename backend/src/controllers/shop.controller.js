@@ -1,291 +1,140 @@
+const prisma = require("../lib/prisma");
+const shape = require("../lib/shape");
 const { catchAsyncError } = require("../middlewares/catchAsync.middleware");
-const Shop = require("../models/shop.model");
-const ShopMember = require("../models/shop-member.model");
-const UserSubscription = require("../models/user-subscription.model");
-const SubscriptionPlan = require("../models/subscription-plan.model");
 const ErrorHandler = require("../helper/error.helper");
 
-// Helper: generate slug from shop name
 function slugify(text) {
-    return text
-        .toLowerCase()
-        .trim()
-        .replace(/[^\w\s-]/g, "")
-        .replace(/[\s_]+/g, "-")
-        .replace(/-+/g, "-")
-        .concat("-", Date.now().toString(36));
+  return text.toLowerCase().trim().replace(/[^\w\s-]/g, "").replace(/[\s_]+/g, "-").replace(/-+/g, "-").concat("-", Date.now().toString(36));
 }
 
-// Helper: get active subscription limits for a user
 async function getUserLimits(userId) {
-    const sub = await UserSubscription.findOne({
-        userId,
-        status: "active",
-    }).populate("planId");
-
-    if (!sub || !sub.planId) {
-        // Fall back to free plan defaults
-        return { maxShops: 1, maxModeratorsPerShop: 0, maxProductsPerShop: 10 };
-    }
-    return {
-        maxShops: sub.planId.maxShops,
-        maxModeratorsPerShop: sub.planId.maxModeratorsPerShop,
-        maxProductsPerShop: sub.planId.maxProductsPerShop,
-    };
+  const sub = await prisma.userSubscription.findFirst({ where: { userId, status: "active" }, include: { plan: true } });
+  if (!sub?.plan) return { maxShops: 1, maxModeratorsPerShop: 0, maxProductsPerShop: 10 };
+  return { maxShops: sub.plan.maxShops, maxModeratorsPerShop: sub.plan.maxModeratorsPerShop, maxProductsPerShop: sub.plan.maxProductsPerShop };
 }
 
-// ===> Create a shop <===
+/** API address/socialLinks/receiptConfig objects -> flat columns (only keys that were sent). */
+function shopColumns(b) {
+  const d = {};
+  const a = b.address || {};
+  if (a.address_line1 !== undefined) d.addressLine1 = a.address_line1;
+  if (a.address_line2 !== undefined) d.addressLine2 = a.address_line2;
+  if (a.city !== undefined) d.city = a.city;
+  if (a.state !== undefined) d.state = a.state;
+  if (a.postal_code !== undefined) d.postalCode = a.postal_code;
+  if (a.country !== undefined) d.country = a.country;
+  const s = b.socialLinks || {};
+  if (s.facebook !== undefined) d.facebook = s.facebook;
+  if (s.instagram !== undefined) d.instagram = s.instagram;
+  const r = b.receiptConfig || {};
+  ["headerText", "footerText", "showLogo", "accentColor"].forEach((k) => r[k] !== undefined && (d[k] = r[k]));
+  return d;
+}
+
 exports.createShop = catchAsyncError(async (req, res, next) => {
-    const userId = req.user._id;
-    const { name, contactNumber, address, socialLinks } = req.body;
-
-    // Check subscription limits
-    const limits = await getUserLimits(userId);
-    const existingShopCount = await Shop.countDocuments({ ownerId: userId });
-
-    if (existingShopCount >= limits.maxShops) {
-        return next(
-            new ErrorHandler(
-                `You've reached your shop limit (${limits.maxShops}). Upgrade your plan to add more.`,
-                403
-            )
-        );
-    }
-
-    const slug = slugify(name);
-
-    const shop = await Shop.create({
-        ownerId: userId,
-        name,
-        slug,
-        contactNumber: contactNumber || "",
-        address: address || {},
-        socialLinks: socialLinks || {},
-    });
-
-    // Auto-add owner as a shop member
-    await ShopMember.create({
-        shopId: shop._id,
-        userId,
-        role: "owner",
-        invitedBy: userId,
-    });
-
-    return res.status(201).json({
-        success: true,
-        shop,
-        message: "Shop created successfully!",
-    });
+  const userId = req.user.id;
+  const { name, contactNumber } = req.body;
+  const limits = await getUserLimits(userId);
+  if ((await prisma.shop.count({ where: { ownerId: userId } })) >= limits.maxShops) {
+    return next(new ErrorHandler(`You've reached your shop limit (${limits.maxShops}). Upgrade your plan to add more.`, 403));
+  }
+  const shop = await prisma.$transaction(async (tx) => {
+    const s = await tx.shop.create({ data: { ownerId: userId, name, slug: slugify(name), contactNumber: contactNumber || "", ...shopColumns(req.body) } });
+    await tx.shopMember.create({ data: { shopId: s.id, userId, role: "owner", invitedBy: userId } });
+    return s;
+  });
+  return res.status(201).json({ success: true, shop: shape.shop(shop), message: "Shop created successfully!" });
 });
 
-// ===> List my shops <===
-exports.myShops = catchAsyncError(async (req, res, next) => {
-    const userId = req.user._id;
-
-    // Shops I own
-    const ownedShops = await Shop.find({ ownerId: userId });
-
-    // Shops I'm a member of (as moderator)
-    const memberships = await ShopMember.find({
-        userId,
-        role: "moderator",
-        status: "active",
-    });
-    const memberShopIds = memberships.map((m) => m.shopId);
-    const memberShops = await Shop.find({ _id: { $in: memberShopIds } });
-
-    return res.status(200).json({
-        success: true,
-        ownedShops,
-        memberShops,
-    });
+exports.myShops = catchAsyncError(async (req, res) => {
+  const userId = req.user.id;
+  const ownedShops = await prisma.shop.findMany({ where: { ownerId: userId } });
+  const memberShops = await prisma.shop.findMany({ where: { members: { some: { userId, role: "moderator", status: "active" } } } });
+  return res.status(200).json({ success: true, ownedShops: ownedShops.map(shape.shop), memberShops: memberShops.map(shape.shop) });
 });
 
-// ===> Get single shop <===
 exports.getShop = catchAsyncError(async (req, res, next) => {
-    const shop = await Shop.findById(req.params.id);
-    if (!shop) {
-        return next(new ErrorHandler("Shop not found!", 404));
-    }
-
-    // Check access: must be owner or active member
-    const userId = req.user._id.toString();
-    if (shop.ownerId.toString() !== userId) {
-        const member = await ShopMember.findOne({
-            shopId: shop._id,
-            userId: req.user._id,
-            status: "active",
-        });
-        if (!member) {
-            return next(new ErrorHandler("You don't have access to this shop!", 403));
-        }
-    }
-
-    return res.status(200).json({
-        success: true,
-        shop,
-    });
+  const shop = await prisma.shop.findUnique({ where: { id: req.params.id } });
+  if (!shop) return next(new ErrorHandler("Shop not found!", 404));
+  if (shop.ownerId !== req.user.id) {
+    const member = await prisma.shopMember.findFirst({ where: { shopId: shop.id, userId: req.user.id, status: "active" } });
+    if (!member) return next(new ErrorHandler("You don't have access to this shop!", 403));
+  }
+  return res.status(200).json({ success: true, shop: shape.shop(shop) });
 });
 
-// ===> Update shop <===
 exports.updateShop = catchAsyncError(async (req, res, next) => {
-    const shop = await Shop.findById(req.params.id);
-    if (!shop) {
-        return next(new ErrorHandler("Shop not found!", 404));
-    }
+  const shop = await prisma.shop.findUnique({ where: { id: req.params.id } });
+  if (!shop) return next(new ErrorHandler("Shop not found!", 404));
+  if (shop.ownerId !== req.user.id) return next(new ErrorHandler("Only the shop owner can update!", 403));
 
-    // Only owner can update
-    if (shop.ownerId.toString() !== req.user._id.toString()) {
-        return next(new ErrorHandler("Only the shop owner can update!", 403));
-    }
-
-    const { name, contactNumber, address, socialLinks, receiptConfig } = req.body;
-
-    const updateData = {};
-    if (name) {
-        updateData.name = name;
-        updateData.slug = slugify(name);
-    }
-    if (contactNumber !== undefined) updateData.contactNumber = contactNumber;
-    if (address) updateData.address = { ...shop.address.toObject(), ...address };
-    if (socialLinks)
-        updateData.socialLinks = { ...shop.socialLinks.toObject(), ...socialLinks };
-    if (receiptConfig)
-        updateData.receiptConfig = {
-            ...shop.receiptConfig.toObject(),
-            ...receiptConfig,
-        };
-
-    await Shop.updateOne({ _id: shop._id }, { $set: updateData });
-    const updated = await Shop.findById(shop._id);
-
-    return res.status(200).json({
-        success: true,
-        shop: updated,
-        message: "Shop updated successfully!",
-    });
+  const data = shopColumns(req.body);
+  if (req.body.name) {
+    data.name = req.body.name;
+    data.slug = slugify(req.body.name);
+  }
+  if (req.body.contactNumber !== undefined) data.contactNumber = req.body.contactNumber;
+  const updated = await prisma.shop.update({ where: { id: shop.id }, data });
+  return res.status(200).json({ success: true, shop: shape.shop(updated), message: "Shop updated successfully!" });
 });
 
-// ===> Delete shop <===
 exports.deleteShop = catchAsyncError(async (req, res, next) => {
-    const shop = await Shop.findById(req.params.id);
-    if (!shop) {
-        return next(new ErrorHandler("Shop not found!", 404));
-    }
-
-    if (shop.ownerId.toString() !== req.user._id.toString()) {
-        return next(new ErrorHandler("Only the shop owner can delete!", 403));
-    }
-
-    // Remove all members
-    await ShopMember.deleteMany({ shopId: shop._id });
-    await shop.deleteOne();
-
-    return res.status(200).json({
-        success: true,
-        message: "Shop deleted successfully!",
-    });
+  const shop = await prisma.shop.findUnique({ where: { id: req.params.id } });
+  if (!shop) return next(new ErrorHandler("Shop not found!", 404));
+  if (shop.ownerId !== req.user.id) return next(new ErrorHandler("Only the shop owner can delete!", 403));
+  await prisma.$transaction([
+    prisma.invoice.deleteMany({ where: { shopId: shop.id } }),
+    prisma.customer.deleteMany({ where: { shopId: shop.id } }),
+    prisma.product.deleteMany({ where: { shopId: shop.id } }),
+    prisma.shopMember.deleteMany({ where: { shopId: shop.id } }),
+    prisma.shop.delete({ where: { id: shop.id } }),
+  ]);
+  return res.status(200).json({ success: true, message: "Shop deleted successfully!" });
 });
 
-// ===> Add moderator to shop <===
 exports.addMember = catchAsyncError(async (req, res, next) => {
-    const shop = await Shop.findById(req.params.id);
-    if (!shop) {
-        return next(new ErrorHandler("Shop not found!", 404));
-    }
+  const shop = await prisma.shop.findUnique({ where: { id: req.params.id } });
+  if (!shop) return next(new ErrorHandler("Shop not found!", 404));
+  if (shop.ownerId !== req.user.id) return next(new ErrorHandler("Only the shop owner can add members!", 403));
 
-    if (shop.ownerId.toString() !== req.user._id.toString()) {
-        return next(new ErrorHandler("Only the shop owner can add members!", 403));
-    }
-
-    // Check moderator limit
-    const limits = await getUserLimits(req.user._id);
-    const currentMods = await ShopMember.countDocuments({
-        shopId: shop._id,
-        role: "moderator",
-        status: "active",
-    });
-
-    if (currentMods >= limits.maxModeratorsPerShop) {
-        return next(
-            new ErrorHandler(
-                `Moderator limit reached (${limits.maxModeratorsPerShop}). Upgrade to add more.`,
-                403
-            )
-        );
-    }
-
-    const { userId, permissions } = req.body;
-
-    // Check if already a member
-    const existing = await ShopMember.findOne({
-        shopId: shop._id,
-        userId,
-    });
-    if (existing) {
-        return next(new ErrorHandler("User is already a member of this shop!", 409));
-    }
-
-    const member = await ShopMember.create({
-        shopId: shop._id,
-        userId,
-        role: "moderator",
-        permissions: permissions || {},
-        invitedBy: req.user._id,
-    });
-
-    return res.status(201).json({
-        success: true,
-        member,
-        message: "Moderator added successfully!",
-    });
+  const limits = await getUserLimits(req.user.id);
+  const mods = await prisma.shopMember.count({ where: { shopId: shop.id, role: "moderator", status: "active" } });
+  if (mods >= limits.maxModeratorsPerShop) {
+    return next(new ErrorHandler(`Moderator limit reached (${limits.maxModeratorsPerShop}). Upgrade to add more.`, 403));
+  }
+  const { userId, permissions = {} } = req.body;
+  if (await prisma.shopMember.findUnique({ where: { shopId_userId: { shopId: shop.id, userId } } })) {
+    return next(new ErrorHandler("User is already a member of this shop!", 409));
+  }
+  const m = await prisma.shopMember.create({
+    data: { shopId: shop.id, userId, role: "moderator", invitedBy: req.user.id, ...pickPerms(permissions) },
+  });
+  return res.status(201).json({ success: true, member: shape.member(m), message: "Moderator added successfully!" });
 });
 
-// ===> Remove member from shop <===
+function pickPerms(p) {
+  const d = {};
+  ["canCreateProduct", "canCreateInvoice", "canViewReports", "canManageOrders"].forEach((k) => p[k] !== undefined && (d[k] = !!p[k]));
+  return d;
+}
+
 exports.removeMember = catchAsyncError(async (req, res, next) => {
-    const shop = await Shop.findById(req.params.id);
-    if (!shop) {
-        return next(new ErrorHandler("Shop not found!", 404));
-    }
-
-    if (shop.ownerId.toString() !== req.user._id.toString()) {
-        return next(
-            new ErrorHandler("Only the shop owner can remove members!", 403)
-        );
-    }
-
-    const member = await ShopMember.findOne({
-        shopId: shop._id,
-        userId: req.params.userId,
-        role: "moderator",
-    });
-
-    if (!member) {
-        return next(new ErrorHandler("Member not found!", 404));
-    }
-
-    await member.deleteOne();
-
-    return res.status(200).json({
-        success: true,
-        message: "Member removed successfully!",
-    });
+  const shop = await prisma.shop.findUnique({ where: { id: req.params.id } });
+  if (!shop) return next(new ErrorHandler("Shop not found!", 404));
+  if (shop.ownerId !== req.user.id) return next(new ErrorHandler("Only the shop owner can remove members!", 403));
+  const m = await prisma.shopMember.findFirst({ where: { shopId: shop.id, userId: req.params.userId, role: "moderator" } });
+  if (!m) return next(new ErrorHandler("Member not found!", 404));
+  await prisma.shopMember.delete({ where: { id: m.id } });
+  return res.status(200).json({ success: true, message: "Member removed successfully!" });
 });
 
-// ===> List shop members <===
 exports.listMembers = catchAsyncError(async (req, res, next) => {
-    const shop = await Shop.findById(req.params.id);
-    if (!shop) {
-        return next(new ErrorHandler("Shop not found!", 404));
-    }
-
-    const members = await ShopMember.find({ shopId: shop._id }).populate(
-        "userId",
-        "name email phone image"
-    );
-
-    return res.status(200).json({
-        success: true,
-        members,
-    });
+  const shop = await prisma.shop.findUnique({ where: { id: req.params.id } });
+  if (!shop) return next(new ErrorHandler("Shop not found!", 404));
+  const rows = await prisma.shopMember.findMany({
+    where: { shopId: shop.id },
+    include: { user: { select: { id: true, name: true, email: true, phone: true, image: true } } },
+  });
+  const members = rows.map(({ user, ...m }) => ({ ...shape.member(m), userId: shape.ser({ ...user, image: shape.img(user.image) }) }));
+  return res.status(200).json({ success: true, members });
 });

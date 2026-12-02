@@ -1,43 +1,30 @@
-// ==>internal import<==
 const jwt = require("jsonwebtoken");
-const User = require("../models/user.model");
+const prisma = require("../lib/prisma");
 const ErrorHandler = require("../helper/error.helper");
 
 const authCheck = async (req, res, next) => {
   try {
-    // Get the Authorization header
-    const authHeader = req.headers.authorization;
+    const h = req.headers.authorization;
+    const token = h && h.startsWith("Bearer ") ? h.split(" ")[1] : "";
+    if (!token) return next(new ErrorHandler("Unauthenticated!", 401));
 
-    // Check if the header is present and starts with 'Bearer'
-    let access_token = "";
-    if (authHeader && authHeader.startsWith("Bearer ")) {
-      // Extract the token part
-      access_token = authHeader.split(" ")[1];
-    }
-    if (!access_token) {
-      return next(new ErrorHandler("Unauthenticated!", 401));
-    }
-    const { email } = jwt.verify(access_token, process.env.JWT_SECRET_KEY);
+    const { email } = jwt.verify(token, process.env.JWT_SECRET_KEY);
+    const user = await prisma.user.findUnique({ where: { email } });
+    if (!user) return next(new ErrorHandler("User not found", 404));
+    if (user.status === "inactive") return next(new ErrorHandler("Your account is blocked!", 403));
 
-    // exist user in database query
-    const existUser = await User.findOne({ email });
-    if (!existUser) {
-      return next(new ErrorHandler("User not found", 404));
-    }
-    req.user = existUser;
+    req.user = { ...user, _id: user.id }; // controllers use req.user._id
     next();
   } catch (error) {
-    console.log(error);
     return next(new ErrorHandler("Unauthenticated!", 401));
   }
 };
 
-const roleCheck = (...roles) => {
-  return (req, res, next) => {
-    if (!roles.includes(req?.user?.role)) {
-      return next(new ErrorHandler(`Forbidden! You don't have permission.`, 403));
-    }
-    next();
-  };
+const roleCheck = (...roles) => (req, res, next) => {
+  if (!roles.includes(req?.user?.role)) {
+    return next(new ErrorHandler(`Forbidden! You don't have permission.`, 403));
+  }
+  next();
 };
+
 module.exports = { authCheck, roleCheck };

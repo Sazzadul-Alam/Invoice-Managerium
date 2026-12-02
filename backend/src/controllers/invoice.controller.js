@@ -1,442 +1,184 @@
+const prisma = require("../lib/prisma");
+const shape = require("../lib/shape");
 const { catchAsyncError } = require("../middlewares/catchAsync.middleware");
-const Invoice = require("../models/invoice.model");
-const Shop = require("../models/shop.model");
-const ShopMember = require("../models/shop-member.model");
-const UserSubscription = require("../models/user-subscription.model");
-const SubscriptionPlan = require("../models/subscription-plan.model");
-const Customer = require("../models/customer.model");
 const ErrorHandler = require("../helper/error.helper");
 
-/* ── Helpers ── */
-
-// Check if user is an active member (owner or moderator) of a shop
 async function assertShopAccess(shopId, userId) {
-  const shop = await Shop.findById(shopId);
+  const shop = await prisma.shop.findUnique({ where: { id: shopId } });
   if (!shop) throw new ErrorHandler("Shop not found!", 404);
-
-  const isOwner = shop.ownerId.toString() === userId.toString();
-  if (isOwner) return shop;
-
-  const member = await ShopMember.findOne({
-    shopId,
-    userId,
-    status: "active",
-  });
+  if (shop.ownerId === userId) return shop;
+  const member = await prisma.shopMember.findFirst({ where: { shopId, userId, status: "active" } });
   if (!member) throw new ErrorHandler("Access denied to this shop!", 403);
-
   return shop;
 }
 
-// Get current month invoice count for a shop
-async function getMonthlyInvoiceCount(shopId) {
-  const start = new Date();
-  start.setDate(1);
-  start.setHours(0, 0, 0, 0);
-  return Invoice.countDocuments({ shopId, createdAt: { $gte: start }, is_deleted: false });
+async function maxInvoicesPerMonth(ownerId) {
+  const sub = await prisma.userSubscription.findFirst({ where: { userId: ownerId, status: "active" }, include: { plan: true } });
+  return sub?.plan ? sub.plan.maxInvoicesPerMonth : 20;
 }
 
-// Get user's active subscription limits
-async function getUserLimits(ownerId) {
-  const sub = await UserSubscription.findOne({
-    userId: ownerId,
-    status: "active",
-  }).populate("planId");
-
-  if (!sub?.planId) {
-    return { maxInvoicesPerMonth: 20 };
-  }
-  return { maxInvoicesPerMonth: sub.planId.maxInvoicesPerMonth };
-}
-
-// Generate next invoice number: IN-MMYY-XXXX where XXXX is random alphanumeric
 async function generateInvoiceNumber() {
   const now = new Date();
-  const mm = String(now.getMonth() + 1).padStart(2, "0");
-  const yy = String(now.getFullYear()).slice(-2);
-  const prefix = `IN-${mm}${yy}-`;
-
+  const prefix = `IN-${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getFullYear()).slice(-2)}-`;
   const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-  let suffix = "";
-  for (let i = 0; i < 4; i++) {
-    suffix += chars.charAt(Math.floor(Math.random() * chars.length));
+  for (;;) {
+    let s = "";
+    for (let i = 0; i < 4; i++) s += chars.charAt(Math.floor(Math.random() * chars.length));
+    if (!(await prisma.invoice.findUnique({ where: { invoiceNumber: prefix + s } }))) return prefix + s;
   }
-
-  const fullId = `${prefix}${suffix}`;
-
-  // Safety check: ensure global uniqueness across the entire database
-  const exists = await Invoice.findOne({ invoiceNumber: fullId });
-  if (exists) {
-    return generateInvoiceNumber(); // Collision occurred, retry recursively
-  }
-
-  return fullId;
 }
 
-/* ═══════════════════════════════════════════════════════════════════════════ */
-/*  Invoice CRUD                                                              */
-/* ═══════════════════════════════════════════════════════════════════════════ */
+const totals = (items, discountType, discount, tax, deliveryCharge, advanceAmount) => {
+  const subtotal = items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0);
+  const discountAmount = discountType === "percentage" ? (subtotal * discount) / 100 : discount;
+  const grandTotal = subtotal - discountAmount + tax + Number(deliveryCharge || 0) - Number(advanceAmount || 0);
+  return { subtotal, discountAmount, grandTotal };
+};
 
-// ===> Create invoice <===
+/** Adds createdBy: {_id,name,email} (the old populate) to one or many invoices. */
+async function present(invoices) {
+  const list = Array.isArray(invoices) ? invoices : [invoices];
+  const ids = [...new Set(list.map((i) => i.createdBy))];
+  const users = await prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, email: true } });
+  const byId = Object.fromEntries(users.map((u) => [u.id, u]));
+  const out = list.map((i) => shape.ser({ ...i, createdBy: byId[i.createdBy] || i.createdBy }));
+  return Array.isArray(invoices) ? out : out[0];
+}
+
+const itemRows = (items) => items.map((i) => ({ name: i.name, quantity: i.quantity, unitPrice: i.unitPrice, total: i.unitPrice * i.quantity }));
+
 exports.createInvoice = catchAsyncError(async (req, res, next) => {
   const { shopId } = req.params;
-  const userId = req.user._id;
+  const userId = req.user.id;
+  const shop = await assertShopAccess(shopId, userId);
 
-  const shop = await assertShopAccess(shopId, userId).catch((e) =>
-    next(e)
-  );
-  if (!shop) return;
-
-  // Monthly invoice limit check
-  const limits = await getUserLimits(shop.ownerId);
-  if (limits.maxInvoicesPerMonth !== -1) {
-    const monthCount = await getMonthlyInvoiceCount(shopId);
-    if (monthCount >= limits.maxInvoicesPerMonth) {
-      return next(
-        new ErrorHandler(
-          `Monthly invoice limit reached (${limits.maxInvoicesPerMonth}). Upgrade your plan.`,
-          403
-        )
-      );
-    }
+  const limit = await maxInvoicesPerMonth(shop.ownerId);
+  if (limit !== -1) {
+    const start = new Date();
+    start.setDate(1);
+    start.setHours(0, 0, 0, 0);
+    const count = await prisma.invoice.count({ where: { shopId, createdAt: { gte: start }, is_deleted: false } });
+    if (count >= limit) return next(new ErrorHandler(`Monthly invoice limit reached (${limit}). Upgrade your plan.`, 403));
   }
 
   const {
-    customerName,
-    customerPhone,
-    customerEmail,
-    customerAddress,
-    items,
-    discountType = "flat",
-    discount = 0,
-    tax = 0,
-    advanceAmount = 0,
-    deliveryCharge = 0,
-    isDeliveryPaid = false,
-    notes = "",
-    status = "issued",
-    date,
+    customerName, customerPhone, customerEmail, customerAddress, items,
+    discountType = "flat", discount = 0, tax = 0, advanceAmount = 0, deliveryCharge = 0,
+    isDeliveryPaid = false, notes = "", status = "issued", date,
   } = req.body;
-
-  // Compute totals server-side to avoid tampering
-  const subtotal = items.reduce(
-    (sum, item) => sum + item.unitPrice * item.quantity,
-    0
-  );
-
-  let discountAmount = 0;
-  if (discountType === "percentage") {
-    discountAmount = (subtotal * discount) / 100;
-  } else {
-    discountAmount = discount;
-  }
-
-  const grandTotal = subtotal - discountAmount + tax + Number(deliveryCharge) - Number(advanceAmount);
-
-  const invoiceNumber = await generateInvoiceNumber();
+  const { subtotal, discountAmount, grandTotal } = totals(items, discountType, discount, tax, deliveryCharge, advanceAmount);
 
   let customerId = null;
   if (customerPhone || customerName) {
-    // Upsert customer by phone (or name if no phone is provided for this shop)
-    const query = customerPhone ? { shopId, phone: customerPhone } : { shopId, name: customerName };
-    const customer = await Customer.findOneAndUpdate(
-      query,
-      {
-        $set: {
-          ownerId: shop.ownerId,
-          createdBy: userId,
-          name: customerName || "",
-          phone: customerPhone || "",
-          email: customerEmail || "",
-          address: customerAddress || "",
-        },
-        $inc: {
-          totalInvoices: 1,
-          totalSpent: grandTotal,
-        }
-      },
-      { new: true, upsert: true }
-    );
-    customerId = customer._id;
+    const where = customerPhone ? { shopId, phone: customerPhone } : { shopId, name: customerName };
+    const fields = { ownerId: shop.ownerId, createdBy: userId, name: customerName || "", phone: customerPhone || "", email: customerEmail || "", address: customerAddress || "" };
+    const existing = await prisma.customer.findFirst({ where });
+    const customer = existing
+      ? await prisma.customer.update({ where: { id: existing.id }, data: { ...fields, totalInvoices: { increment: 1 }, totalSpent: { increment: grandTotal } } })
+      : await prisma.customer.create({ data: { shopId, ...fields, totalInvoices: 1, totalSpent: grandTotal } });
+    customerId = customer.id;
   }
 
-  const invoice = await Invoice.create({
-    shopId,
-    ownerId: shop.ownerId,
-    createdBy: userId,
-    invoiceNumber,
-    customerId,
-    customerName: customerName || "",
-    customerPhone: customerPhone || "",
-    customerEmail: customerEmail || "",
-    customerAddress: customerAddress || "",
-    items: items.map((item) => ({
-      name: item.name,
-      quantity: item.quantity,
-      unitPrice: item.unitPrice,
-      total: item.unitPrice * item.quantity,
-    })),
-    subtotal,
-    discountType,
-    discount,
-    discountAmount,
-    tax,
-    advanceAmount,
-    deliveryCharge,
-    isDeliveryPaid,
-    grandTotal,
-    notes,
-    status,
-    ...(date && { createdAt: new Date(date) }),
+  const when = date ? new Date(date) : undefined;
+  const invoice = await prisma.invoice.create({
+    data: {
+      shopId, ownerId: shop.ownerId, createdBy: userId, invoiceNumber: await generateInvoiceNumber(), customerId,
+      customerName: customerName || "", customerPhone: customerPhone || "", customerEmail: customerEmail || "", customerAddress: customerAddress || "",
+      items: { create: itemRows(items) },
+      subtotal, discountType, discount, discountAmount, tax, advanceAmount, deliveryCharge, isDeliveryPaid, grandTotal, notes, status,
+      ...(when && { createdAt: when, invoiceDate: when }),
+    },
+    include: { items: true },
   });
-
-  return res.status(201).json({
-    success: true,
-    invoice,
-    message: "Invoice created successfully!",
-  });
+  return res.status(201).json({ success: true, invoice: shape.ser(invoice), message: "Invoice created successfully!" });
 });
 
-// ===> List invoices for a shop <===
-exports.listInvoices = catchAsyncError(async (req, res, next) => {
+exports.listInvoices = catchAsyncError(async (req, res) => {
   const { shopId } = req.params;
-  const userId = req.user._id;
-
-  await assertShopAccess(shopId, userId).catch((e) => next(e));
-
+  await assertShopAccess(shopId, req.user.id);
   const { page = 1, limit = 20, status, dateFrom, dateTo, search } = req.query;
-  const skip = (Number(page) - 1) * Number(limit);
-  const filter = { shopId, is_deleted: false };
-  if (status) filter.status = status;
 
+  const where = { shopId, is_deleted: false };
+  if (status) where.status = status;
   if (dateFrom || dateTo) {
-    filter.invoiceDate = {};
-    if (dateFrom) {
-      const start = new Date(dateFrom);
-      start.setHours(0, 0, 0, 0);
-      filter.invoiceDate.$gte = start;
-    }
-    if (dateTo) {
-      const end = new Date(dateTo);
-      end.setHours(23, 59, 59, 999);
-      filter.invoiceDate.$lte = end;
-    }
+    where.invoiceDate = {};
+    if (dateFrom) where.invoiceDate.gte = new Date(new Date(dateFrom).setHours(0, 0, 0, 0));
+    if (dateTo) where.invoiceDate.lte = new Date(new Date(dateTo).setHours(23, 59, 59, 999));
   }
-
   if (search) {
-    const regex = { $regex: search, $options: "i" };
-    filter.$or = [
-      { customerName: regex },
-      { invoiceNumber: regex },
-      { customerPhone: regex },
-    ];
+    const c = { contains: search, mode: "insensitive" };
+    where.OR = [{ customerName: c }, { invoiceNumber: c }, { customerPhone: c }];
   }
-
   const [invoices, total] = await Promise.all([
-    Invoice.find(filter)
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(Number(limit))
-      .populate("createdBy", "name email"),
-    Invoice.countDocuments(filter),
+    prisma.invoice.findMany({ where, orderBy: { createdAt: "desc" }, skip: (Number(page) - 1) * Number(limit), take: Number(limit), include: { items: true } }),
+    prisma.invoice.count({ where }),
   ]);
-
-  return res.status(200).json({
-    success: true,
-    invoices,
-    total,
-    page: Number(page),
-  });
+  return res.status(200).json({ success: true, invoices: await present(invoices), total, page: Number(page) });
 });
 
-// ===> Get single invoice <===
 exports.getInvoice = catchAsyncError(async (req, res, next) => {
   const { shopId, invoiceId } = req.params;
-  const userId = req.user._id;
-
-  await assertShopAccess(shopId, userId).catch((e) => next(e));
-
-  const invoice = await Invoice.findOne({
-    _id: invoiceId,
-    shopId,
-    is_deleted: false,
-  }).populate("createdBy", "name email");
-
-  if (!invoice) {
-    return next(new ErrorHandler("Invoice not found!", 404));
-  }
-
-  return res.status(200).json({
-    success: true,
-    invoice,
-  });
+  await assertShopAccess(shopId, req.user.id);
+  const invoice = await prisma.invoice.findFirst({ where: { id: invoiceId, shopId, is_deleted: false }, include: { items: true } });
+  if (!invoice) return next(new ErrorHandler("Invoice not found!", 404));
+  return res.status(200).json({ success: true, invoice: await present(invoice) });
 });
 
-// ===> Update invoice <===
 exports.updateInvoice = catchAsyncError(async (req, res, next) => {
   const { shopId, invoiceId } = req.params;
-  const userId = req.user._id;
+  await assertShopAccess(shopId, req.user.id);
+  const inv = await prisma.invoice.findFirst({ where: { id: invoiceId, shopId, is_deleted: false }, include: { items: true } });
+  if (!inv) return next(new ErrorHandler("Invoice not found!", 404));
 
-  const shop = await assertShopAccess(shopId, userId).catch((e) => next(e));
-  if (!shop) return;
-
-  const invoice = await Invoice.findOne({ _id: invoiceId, shopId, is_deleted: false });
-  if (!invoice) {
-    return next(new ErrorHandler("Invoice not found!", 404));
+  const b = req.body;
+  const pick = (k) => (b[k] !== undefined ? b[k] : inv[k]);
+  const items = b.items ? itemRows(b.items) : inv.items;
+  const { subtotal, discountAmount, grandTotal } = totals(
+    items.map((i) => ({ unitPrice: i.unitPrice, quantity: i.quantity })),
+    pick("discountType"), pick("discount"), pick("tax") || 0, pick("deliveryCharge"), pick("advanceAmount")
+  );
+  const data = { subtotal, discountAmount, grandTotal };
+  ["customerName", "customerPhone", "customerEmail", "customerAddress", "notes", "status", "discountType", "discount", "tax", "advanceAmount", "deliveryCharge", "isDeliveryPaid"].forEach((k) => b[k] !== undefined && (data[k] = b[k]));
+  if (b.date !== undefined) {
+    data.createdAt = new Date(b.date);
+    data.invoiceDate = new Date(b.date);
   }
+  if (b.items) data.items = { deleteMany: {}, create: items };
 
-  const {
-    customerName,
-    customerPhone,
-    customerEmail,
-    customerAddress,
-    items,
-    discountType,
-    discount,
-    tax,
-    advanceAmount,
-    deliveryCharge,
-    isDeliveryPaid,
-    notes,
-    status,
-    date,
-  } = req.body;
-
-  if (customerName !== undefined) invoice.customerName = customerName;
-  if (customerPhone !== undefined) invoice.customerPhone = customerPhone;
-  if (customerEmail !== undefined) invoice.customerEmail = customerEmail;
-  if (customerAddress !== undefined) invoice.customerAddress = customerAddress;
-  if (notes !== undefined) invoice.notes = notes;
-  if (status !== undefined) invoice.status = status;
-  if (date !== undefined) invoice.createdAt = new Date(date);
-
-  if (items) {
-    invoice.items = items.map((item) => ({
-      name: item.name,
-      quantity: item.quantity,
-      unitPrice: item.unitPrice,
-      total: item.unitPrice * item.quantity,
-    }));
-  }
-
-  if (discountType !== undefined) invoice.discountType = discountType;
-  if (discount !== undefined) invoice.discount = discount;
-  if (tax !== undefined) invoice.tax = tax;
-  if (advanceAmount !== undefined) invoice.advanceAmount = advanceAmount;
-  if (deliveryCharge !== undefined) invoice.deliveryCharge = deliveryCharge;
-  if (isDeliveryPaid !== undefined) invoice.isDeliveryPaid = isDeliveryPaid;
-
-  // Recompute totals
-  const subtotal = invoice.items.reduce((sum, item) => sum + item.total, 0);
-  invoice.subtotal = subtotal;
-
-  let discountAmount = 0;
-  if (invoice.discountType === "percentage") {
-    discountAmount = (subtotal * invoice.discount) / 100;
-  } else {
-    discountAmount = invoice.discount;
-  }
-  invoice.discountAmount = discountAmount;
-
-  invoice.grandTotal = subtotal - discountAmount + (invoice.tax || 0) + (Number(invoice.deliveryCharge) || 0) - (Number(invoice.advanceAmount) || 0);
-
-  await invoice.save();
-
-  return res.status(200).json({
-    success: true,
-    invoice,
-    message: "Invoice updated successfully!",
-  });
+  const updated = await prisma.invoice.update({ where: { id: inv.id }, data, include: { items: true } });
+  return res.status(200).json({ success: true, invoice: await present(updated), message: "Invoice updated successfully!" });
 });
 
-// ===> Update invoice status <===
 exports.updateInvoiceStatus = catchAsyncError(async (req, res, next) => {
   const { shopId, invoiceId } = req.params;
-  const userId = req.user._id;
-
-  const shop = await assertShopAccess(shopId, userId).catch((e) => next(e));
-  if (!shop) return;
-
-  const invoice = await Invoice.findOne({ _id: invoiceId, shopId, is_deleted: false });
-  if (!invoice) {
-    return next(new ErrorHandler("Invoice not found!", 404));
-  }
-
+  await assertShopAccess(shopId, req.user.id);
+  const inv = await prisma.invoice.findFirst({ where: { id: invoiceId, shopId, is_deleted: false } });
+  if (!inv) return next(new ErrorHandler("Invoice not found!", 404));
   const { status } = req.body;
-  const allowed = ["draft", "issued", "paid", "void", "printed"];
-  if (!allowed.includes(status)) {
-    return next(new ErrorHandler("Invalid status!", 400));
-  }
-
-  invoice.status = status;
-  await invoice.save();
-
-  return res.status(200).json({
-    success: true,
-    invoice,
-    message: `Invoice marked as ${status}.`,
-  });
+  if (!["draft", "issued", "paid", "void", "printed"].includes(status)) return next(new ErrorHandler("Invalid status!", 400));
+  const updated = await prisma.invoice.update({ where: { id: inv.id }, data: { status }, include: { items: true } });
+  return res.status(200).json({ success: true, invoice: await present(updated), message: `Invoice marked as ${status}.` });
 });
 
-// ===> Delete (void) invoice <===
 exports.deleteInvoice = catchAsyncError(async (req, res, next) => {
   const { shopId, invoiceId } = req.params;
-  const userId = req.user._id;
-
-  const shop = await assertShopAccess(shopId, userId).catch((e) => next(e));
-  if (!shop) return;
-
-  // Only owner can delete
-  if (shop.ownerId.toString() !== userId.toString()) {
-    return next(new ErrorHandler("Only the shop owner can delete invoices!", 403));
-  }
-
-  const invoice = await Invoice.findOneAndUpdate(
-    { _id: invoiceId, shopId },
-    { is_deleted: true },
-    { new: true }
-  );
-  if (!invoice) {
-    return next(new ErrorHandler("Invoice not found!", 404));
-  }
-
-  return res.status(200).json({
-    success: true,
-    message: "Invoice deleted!",
-  });
+  const shop = await assertShopAccess(shopId, req.user.id);
+  if (shop.ownerId !== req.user.id) return next(new ErrorHandler("Only the shop owner can delete invoices!", 403));
+  const r = await prisma.invoice.updateMany({ where: { id: invoiceId, shopId }, data: { is_deleted: true } });
+  if (!r.count) return next(new ErrorHandler("Invoice not found!", 404));
+  return res.status(200).json({ success: true, message: "Invoice deleted!" });
 });
 
-// ===> Invoice stats for a shop <===
-exports.invoiceStats = catchAsyncError(async (req, res, next) => {
+exports.invoiceStats = catchAsyncError(async (req, res) => {
   const { shopId } = req.params;
-  const userId = req.user._id;
-
-  await assertShopAccess(shopId, userId).catch((e) => next(e));
-
+  await assertShopAccess(shopId, req.user.id);
+  const base = { shopId, is_deleted: false };
   const [total, paid, issued, draft, revenue] = await Promise.all([
-    Invoice.countDocuments({ shopId, is_deleted: false }),
-    Invoice.countDocuments({ shopId, status: "paid", is_deleted: false }),
-    Invoice.countDocuments({ shopId, status: "issued", is_deleted: false }),
-    Invoice.countDocuments({ shopId, status: "draft", is_deleted: false }),
-    Invoice.aggregate([
-      { 
-        $match: { 
-          shopId: require("mongoose").Types.ObjectId.createFromHexString(shopId), 
-          status: "paid",
-          is_deleted: false 
-        } 
-      },
-      { $group: { _id: null, total: { $sum: "$grandTotal" } } },
-    ]),
+    prisma.invoice.count({ where: base }),
+    prisma.invoice.count({ where: { ...base, status: "paid" } }),
+    prisma.invoice.count({ where: { ...base, status: "issued" } }),
+    prisma.invoice.count({ where: { ...base, status: "draft" } }),
+    prisma.invoice.aggregate({ where: { ...base, status: "paid" }, _sum: { grandTotal: true } }),
   ]);
-
-  return res.status(200).json({
-    success: true,
-    stats: {
-      total,
-      paid,
-      issued,
-      draft,
-      revenue: revenue[0]?.total || 0,
-    },
-  });
+  return res.status(200).json({ success: true, stats: { total, paid, issued, draft, revenue: revenue._sum.grandTotal || 0 } });
 });

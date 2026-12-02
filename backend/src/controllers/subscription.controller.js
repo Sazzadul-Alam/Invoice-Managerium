@@ -1,404 +1,171 @@
+const prisma = require("../lib/prisma");
+const shape = require("../lib/shape");
 const { catchAsyncError } = require("../middlewares/catchAsync.middleware");
-const SubscriptionPlan = require("../models/subscription-plan.model");
-const UserSubscription = require("../models/user-subscription.model");
-const BillingCycle = require("../models/billing-cycle.model");
-const Shop = require("../models/shop.model");
 const mail = require("../helper/mail.helper");
 const upgradeSubMailTemplate = require("../views/upgradeSubMailTemplate");
 const ErrorHandler = require("../helper/error.helper");
 
-// Helper: slugify plan name
-function slugify(text) {
-    return text
-        .toLowerCase()
-        .trim()
-        .replace(/[^\w\s-]/g, "")
-        .replace(/[\s_]+/g, "-")
-        .replace(/-+/g, "-");
+const slugify = (t) => t.toLowerCase().trim().replace(/[^\w\s-]/g, "").replace(/[\s_]+/g, "-").replace(/-+/g, "-");
+
+/** Subscription row -> API shape; `plan`/`user` relations become the populated planId/userId. */
+function sub({ plan, user, billingCycle, ...rest }) {
+  return shape.ser({
+    ...rest,
+    ...(plan && { planId: shape.plan(plan) }),
+    ...(user && { userId: { ...user, image: shape.img(user.image) } }),
+  });
 }
 
-/* ═══════════════════════════════════════════════════════════════════════════ */
-/*  ADMIN — Plan CRUD                                                        */
-/* ═══════════════════════════════════════════════════════════════════════════ */
-
-// ===> Create plan <===
 exports.createPlan = catchAsyncError(async (req, res, next) => {
-    const {
-        name,
-        description,
-        price,
-        maxShops,
-        maxModeratorsPerShop,
-        maxProductsPerShop,
-        maxInvoicesPerMonth,
-        features,
-        sortOrder,
-    } = req.body;
-
-    const slug = slugify(name);
-
-    const existing = await SubscriptionPlan.findOne({ slug });
-    if (existing) {
-        return next(new ErrorHandler("A plan with this name already exists!", 409));
-    }
-
-    const plan = await SubscriptionPlan.create({
-        name,
-        slug,
-        description: description || "",
-        price,
-        maxShops: maxShops ?? 1,
-        maxModeratorsPerShop: maxModeratorsPerShop ?? 0,
-        maxProductsPerShop: maxProductsPerShop ?? 10,
-        maxInvoicesPerMonth: maxInvoicesPerMonth ?? 20,
-        features: features || {},
-        sortOrder: sortOrder ?? 0,
-    });
-
-    return res.status(201).json({
-        success: true,
-        plan,
-        message: "Plan created successfully!",
-    });
+  const slug = slugify(req.body.name);
+  if (await prisma.subscriptionPlan.findUnique({ where: { slug } })) {
+    return next(new ErrorHandler("A plan with this name already exists!", 409));
+  }
+  const plan = await prisma.subscriptionPlan.create({ data: { ...shape.planInput(req.body), slug } });
+  return res.status(201).json({ success: true, plan: shape.plan(plan), message: "Plan created successfully!" });
 });
 
-// ===> List all plans <===
-exports.listPlans = catchAsyncError(async (req, res, next) => {
-    const plans = await SubscriptionPlan.find({ isActive: true }).sort({ sortOrder: 1 });
-    return res.status(200).json({
-        success: true,
-        plans,
-    });
+exports.listPlans = catchAsyncError(async (req, res) => {
+  const plans = await prisma.subscriptionPlan.findMany({ where: { isActive: true }, orderBy: { sortOrder: "asc" } });
+  return res.status(200).json({ success: true, plans: plans.map(shape.plan) });
 });
 
-// ===> Get single plan <===
 exports.getPlan = catchAsyncError(async (req, res, next) => {
-    const plan = await SubscriptionPlan.findById(req.params.id);
-    if (!plan) {
-        return next(new ErrorHandler("Plan not found!", 404));
-    }
-    return res.status(200).json({
-        success: true,
-        plan,
-    });
+  const plan = await prisma.subscriptionPlan.findUnique({ where: { id: req.params.id } });
+  if (!plan) return next(new ErrorHandler("Plan not found!", 404));
+  return res.status(200).json({ success: true, plan: shape.plan(plan) });
 });
 
-// ===> Update plan <===
 exports.updatePlan = catchAsyncError(async (req, res, next) => {
-    const plan = await SubscriptionPlan.findById(req.params.id);
-    if (!plan) {
-        return next(new ErrorHandler("Plan not found!", 404));
-    }
-
-    const updateData = { ...req.body };
-    if (updateData.name) {
-        updateData.slug = slugify(updateData.name);
-    }
-    if (updateData.features) {
-        updateData.features = { ...plan.features.toObject(), ...updateData.features };
-    }
-
-    await SubscriptionPlan.updateOne({ _id: plan._id }, { $set: updateData });
-    const updated = await SubscriptionPlan.findById(plan._id);
-
-    return res.status(200).json({
-        success: true,
-        plan: updated,
-        message: "Plan updated successfully!",
-    });
+  const plan = await prisma.subscriptionPlan.findUnique({ where: { id: req.params.id } });
+  if (!plan) return next(new ErrorHandler("Plan not found!", 404));
+  const data = shape.planInput(req.body);
+  if (data.name) data.slug = slugify(data.name);
+  const updated = await prisma.subscriptionPlan.update({ where: { id: plan.id }, data });
+  return res.status(200).json({ success: true, plan: shape.plan(updated), message: "Plan updated successfully!" });
 });
 
-// ===> Delete plan <===
 exports.deletePlan = catchAsyncError(async (req, res, next) => {
-    const plan = await SubscriptionPlan.findById(req.params.id);
-    if (!plan) {
-        return next(new ErrorHandler("Plan not found!", 404));
-    }
-
-    // Don't allow deleting if users are on this plan
-    const activeCount = await UserSubscription.countDocuments({
-        planId: plan._id,
-        status: "active",
-    });
-    if (activeCount > 0) {
-        return next(
-            new ErrorHandler(
-                `Cannot delete: ${activeCount} active subscribers on this plan.`,
-                400
-            )
-        );
-    }
-
-    await plan.deleteOne();
-    return res.status(200).json({
-        success: true,
-        message: "Plan deleted successfully!",
-    });
+  const plan = await prisma.subscriptionPlan.findUnique({ where: { id: req.params.id } });
+  if (!plan) return next(new ErrorHandler("Plan not found!", 404));
+  const active = await prisma.userSubscription.count({ where: { planId: plan.id, status: "active" } });
+  if (active > 0) return next(new ErrorHandler(`Cannot delete: ${active} active subscribers on this plan.`, 400));
+  await prisma.subscriptionPlan.delete({ where: { id: plan.id } }).catch(() => {
+    throw new ErrorHandler("Plan is referenced by past subscriptions. Deactivate it instead.", 409);
+  });
+  return res.status(200).json({ success: true, message: "Plan deleted successfully!" });
 });
 
-/* ═══════════════════════════════════════════════════════════════════════════ */
-/*  USER — Purchase subscription                                             */
-/* ═══════════════════════════════════════════════════════════════════════════ */
-
-// ===> Purchase a plan <===
 exports.purchasePlan = catchAsyncError(async (req, res, next) => {
-    const userId = req.user._id;
-    const { planId, billingCycleId, paymentMethod, paymentReference } = req.body;
+  const userId = req.user.id;
+  const { planId, billingCycleId, paymentMethod, paymentReference } = req.body;
 
-    const plan = await SubscriptionPlan.findById(planId);
-    if (!plan) {
-        return next(new ErrorHandler("Plan not found!", 404));
-    }
-    if (!plan.isActive) {
-        return next(new ErrorHandler("This plan is no longer available!", 400));
-    }
+  const plan = await prisma.subscriptionPlan.findUnique({ where: { id: planId } });
+  if (!plan) return next(new ErrorHandler("Plan not found!", 404));
+  if (!plan.isActive) return next(new ErrorHandler("This plan is no longer available!", 400));
 
-    const billingCycle = await BillingCycle.findOne({ _id: billingCycleId, isActive: true });
-    if (!billingCycle) {
-        return next(new ErrorHandler("Invalid or inactive billing cycle!", 400));
-    }
+  // The mobile app doesn't send a billing cycle: default to the shortest active one.
+  const cycle = billingCycleId
+    ? await prisma.billingCycle.findFirst({ where: { id: billingCycleId, isActive: true } })
+    : await prisma.billingCycle.findFirst({ where: { isActive: true }, orderBy: [{ durationInMonths: "asc" }, { sortOrder: "asc" }] });
+  if (!cycle) return next(new ErrorHandler("Invalid or inactive billing cycle!", 400));
 
-    let calculatedAmount = (plan.price * billingCycle.durationInMonths) - billingCycle.discountAmount;
-    if (calculatedAmount < 0) calculatedAmount = 0;
-
-    // Check if user already has a pending request
-    const pendingSub = await UserSubscription.findOne({
-        userId,
-        status: "pending",
-    });
-    if (pendingSub) {
-        return next(
-            new ErrorHandler(
-                "You already have a pending subscription request. Wait for admin approval.",
-                400
-            )
-        );
-    }
-
-    const subscription = await UserSubscription.create({
-        userId,
-        planId,
-        billingCycleId,
-        status: "pending",
-        paymentMethod,
-        paymentReference,
-        paymentAmount: calculatedAmount,
-    });
-
-    return res.status(201).json({
-        success: true,
-        subscription,
-        message:
-            "Subscription request submitted! Admin will review and approve shortly.",
-    });
+  const paymentAmount = Math.max(plan.price * cycle.durationInMonths - cycle.discountAmount, 0);
+  if (await prisma.userSubscription.findFirst({ where: { userId, status: "pending" } })) {
+    return next(new ErrorHandler("You already have a pending subscription request. Wait for admin approval.", 400));
+  }
+  const subscription = await prisma.userSubscription.create({
+    data: { userId, planId, billingCycleId: cycle.id, status: "pending", paymentMethod, paymentReference, paymentAmount },
+  });
+  return res.status(201).json({
+    success: true,
+    subscription: sub(subscription),
+    message: "Subscription request submitted! Admin will review and approve shortly.",
+  });
 });
 
-// ===> My subscription <===
-exports.mySubscription = catchAsyncError(async (req, res, next) => {
-    const userId = req.user._id;
-
-    const sub = await UserSubscription.findOne({
-        userId,
-        status: { $in: ["active", "pending"] },
-    })
-        .populate("planId")
-        .sort({ createdAt: -1 });
-
-    if (!sub) {
-        return res.status(200).json({ success: true, subscription: null });
-    }
-
-    // Real-time expiry check — don't wait for cron
-    if (sub.status === "active" && sub.endDate && new Date(sub.endDate) < new Date()) {
-        await UserSubscription.findByIdAndUpdate(sub._id, { $set: { status: "expired" } });
-        return res.status(200).json({ success: true, subscription: null });
-    }
-
-    return res.status(200).json({ success: true, subscription: sub });
+exports.mySubscription = catchAsyncError(async (req, res) => {
+  const s = await prisma.userSubscription.findFirst({
+    where: { userId: req.user.id, status: { in: ["active", "pending"] } },
+    include: { plan: true },
+    orderBy: { createdAt: "desc" },
+  });
+  if (!s) return res.status(200).json({ success: true, subscription: null });
+  if (s.status === "active" && s.endDate && s.endDate < new Date()) {
+    await prisma.userSubscription.update({ where: { id: s.id }, data: { status: "expired" } });
+    return res.status(200).json({ success: true, subscription: null });
+  }
+  return res.status(200).json({ success: true, subscription: sub(s) });
 });
 
-/* ═══════════════════════════════════════════════════════════════════════════ */
-/*  ADMIN — Manage subscription requests                                     */
-/* ═══════════════════════════════════════════════════════════════════════════ */
-
-// ===> List all subscriptions (with filters) <===
-exports.listSubscriptions = catchAsyncError(async (req, res, next) => {
-    const { status, page = 1, limit = 15 } = req.query;
-    const skip = (Number(page) - 1) * Number(limit);
-
-    const filter = {};
-    if (status) filter.status = status;
-
-    const [subscriptions, total] = await Promise.all([
-        UserSubscription.find(filter)
-            .populate("userId", "name email phone image")
-            .populate("planId", "name price billingCycle")
-            .sort({ createdAt: -1 })
-            .skip(skip)
-            .limit(Number(limit)),
-        UserSubscription.countDocuments(filter),
-    ]);
-
-    const subscriptionsWithShop = await Promise.all(
-        subscriptions.map(async (sub) => {
-            const subObj = sub.toObject();
-            if (subObj.userId && subObj.userId._id) {
-                const shop = await Shop.findOne({ ownerId: subObj.userId._id });
-                subObj.shopName = shop ? shop.name : null;
-            } else {
-                subObj.shopName = null;
-            }
-            return subObj;
-        })
-    );
-
-    return res.status(200).json({
-        success: true,
-        subscriptions: subscriptionsWithShop,
-        total,
-    });
+exports.listSubscriptions = catchAsyncError(async (req, res) => {
+  const { status, page = 1, limit = 15 } = req.query;
+  const where = status ? { status } : {};
+  const [rows, total] = await Promise.all([
+    prisma.userSubscription.findMany({
+      where, orderBy: { createdAt: "desc" }, skip: (Number(page) - 1) * Number(limit), take: Number(limit),
+      include: { user: { select: { id: true, name: true, email: true, phone: true, image: true } }, plan: { select: { id: true, name: true, price: true } } },
+    }),
+    prisma.userSubscription.count({ where }),
+  ]);
+  const shops = await prisma.shop.findMany({ where: { ownerId: { in: rows.map((r) => r.userId) } }, select: { ownerId: true, name: true } });
+  const shopOf = {};
+  shops.forEach((s) => (shopOf[s.ownerId] ??= s.name));
+  const subscriptions = rows.map((r) => ({ ...sub({ ...r, plan: undefined }), planId: shape.ser(r.plan), shopName: shopOf[r.userId] ?? null }));
+  return res.status(200).json({ success: true, subscriptions, total });
 });
 
-// ===> Approve or reject <===
 exports.handleSubscription = catchAsyncError(async (req, res, next) => {
-    const sub = await UserSubscription.findById(req.params.id).populate("userId", "name email");
-    if (!sub) {
-        return next(new ErrorHandler("Subscription not found!", 404));
-    }
-    if (sub.status !== "pending") {
-        return next(
-            new ErrorHandler(`Cannot modify a subscription with status "${sub.status}".`, 400)
-        );
-    }
+  const s = await prisma.userSubscription.findUnique({ where: { id: req.params.id }, include: { user: { select: { id: true, name: true, email: true, image: true } }, plan: true, billingCycle: true } });
+  if (!s) return next(new ErrorHandler("Subscription not found!", 404));
+  if (s.status !== "pending") return next(new ErrorHandler(`Cannot modify a subscription with status "${s.status}".`, 400));
 
-    const { action, rejectionReason } = req.body;
+  const { action, rejectionReason } = req.body;
+  if (action === "approve") {
+    const now = new Date();
+    const endDate = new Date(now);
+    endDate.setMonth(endDate.getMonth() + (s.billingCycle?.durationInMonths ?? 1));
 
-    if (action === "approve") {
-        const plan = await SubscriptionPlan.findById(sub.planId);
-        const billingCycle = await BillingCycle.findById(sub.billingCycleId);
-        const now = new Date();
-        let endDate = new Date(now);
-
-        if (billingCycle) {
-            endDate.setMonth(endDate.getMonth() + billingCycle.durationInMonths);
-        } else {
-            // Fallback just in case
-            endDate.setMonth(endDate.getMonth() + 1);
-        }
-
-        // Expire any existing active subscription for this user
-        await UserSubscription.updateMany(
-            { userId: sub.userId, status: "active" },
-            { $set: { status: "expired" } }
-        );
-
-        sub.status = "active";
-        sub.startDate = now;
-        sub.endDate = endDate;
-        sub.approvedBy = req.user._id;
-        sub.approvedAt = now;
-        await sub.save();
-
-        // Send approval email
-        if (sub.userId && sub.userId.email) {
-            try {
-                await mail({
-                    email: sub.userId.email,
-                    subject: "Subscription Approved / Upgraded!",
-                    body: upgradeSubMailTemplate(sub.userId.name, plan.name),
-                });
-            } catch (err) {
-                console.error("Failed to send subscription upgrade email:", err);
-            }
-        }
-
-        return res.status(200).json({
-            success: true,
-            message: "Subscription approved!",
-            subscription: sub,
-        });
-    }
-
-    if (action === "reject") {
-        sub.status = "cancelled";
-        sub.rejectionReason = rejectionReason || "Rejected by admin";
-        await sub.save();
-
-        return res.status(200).json({
-            success: true,
-            message: "Subscription rejected.",
-            subscription: sub,
-        });
-    }
-});
-
-/* ═══════════════════════════════════════════════════════════════════════════ */
-/*  ADMIN — Stats                                                            */
-/* ═══════════════════════════════════════════════════════════════════════════ */
-
-exports.subscriptionStats = catchAsyncError(async (req, res, next) => {
-    const [pendingCount, activeCount, totalRevenue] = await Promise.all([
-        UserSubscription.countDocuments({ status: "pending" }),
-        UserSubscription.countDocuments({ status: "active" }),
-        UserSubscription.aggregate([
-            { $match: { status: "active" } },
-            { $group: { _id: null, total: { $sum: "$paymentAmount" } } },
-        ]),
+    const [, updated] = await prisma.$transaction([
+      prisma.userSubscription.updateMany({ where: { userId: s.userId, status: "active" }, data: { status: "expired" } }),
+      prisma.userSubscription.update({ where: { id: s.id }, data: { status: "active", startDate: now, endDate, approvedBy: req.user.id, approvedAt: now } }),
     ]);
-
-    return res.status(200).json({
-        success: true,
-        stats: {
-            pending: pendingCount,
-            active: activeCount,
-            revenue: totalRevenue[0]?.total || 0,
-        },
-    });
+    if (s.user?.email) {
+      try {
+        await mail({ email: s.user.email, subject: "Subscription Approved / Upgraded!", body: upgradeSubMailTemplate(s.user.name, s.plan.name) });
+      } catch (err) {
+        console.error("Failed to send subscription upgrade email:", err);
+      }
+    }
+    return res.status(200).json({ success: true, message: "Subscription approved!", subscription: sub(updated) });
+  }
+  if (action === "reject") {
+    const updated = await prisma.userSubscription.update({ where: { id: s.id }, data: { status: "cancelled", rejectionReason: rejectionReason || "Rejected by admin" } });
+    return res.status(200).json({ success: true, message: "Subscription rejected.", subscription: sub(updated) });
+  }
+  return next(new ErrorHandler("action must be approve or reject", 400));
 });
-/* ═══════════════════════════════════════════════════════════════════════════ */
-/*  ADMIN — Toggle Plan Status                                               */
-/* ═══════════════════════════════════════════════════════════════════════════ */
+
+exports.subscriptionStats = catchAsyncError(async (req, res) => {
+  const [pending, active, revenue] = await Promise.all([
+    prisma.userSubscription.count({ where: { status: "pending" } }),
+    prisma.userSubscription.count({ where: { status: "active" } }),
+    prisma.userSubscription.aggregate({ where: { status: "active" }, _sum: { paymentAmount: true } }),
+  ]);
+  return res.status(200).json({ success: true, stats: { pending, active, revenue: revenue._sum.paymentAmount || 0 } });
+});
 
 exports.activeInactivePlan = catchAsyncError(async (req, res, next) => {
-    const { id } = req.params;
-    const { isActive } = req.body;
-
-    const updateData = { isActive };
-    if (!isActive) {
-        updateData.deactivatedAt = new Date();
-    } else {
-        updateData.deactivatedAt = null;
-    }
-
-    await SubscriptionPlan.updateOne({ _id: id }, { $set: updateData });
-    
-    return res.status(200).json({
-        success: true,
-        message: `Subscription plan marked as ${isActive ? "Active" : "Inactive"}!`,
-    });
+  const { isActive } = req.body;
+  const r = await prisma.subscriptionPlan.updateMany({ where: { id: req.params.id }, data: { isActive, deactivatedAt: isActive ? null : new Date() } });
+  if (!r.count) return next(new ErrorHandler("Plan not found!", 404));
+  return res.status(200).json({ success: true, message: `Subscription plan marked as ${isActive ? "Active" : "Inactive"}!` });
 });
 
-// ===> Revoke an active subscription <===
 exports.revokeSubscription = catchAsyncError(async (req, res, next) => {
-    const { id } = req.params;
-    const { reason } = req.body;
-
-    const sub = await UserSubscription.findById(id);
-    if (!sub) {
-        return next(new ErrorHandler("Subscription not found!", 404));
-    }
-
-    if (sub.status !== "active") {
-        return next(new ErrorHandler("Can only revoke active subscriptions.", 400));
-    }
-
-    sub.status = "cancelled";
-    sub.rejectionReason = reason || "Revoked by administrator";
-    await sub.save();
-
-    return res.status(200).json({
-        success: true,
-        message: "Subscription has been revoked successfully.",
-        subscription: sub,
-    });
+  const s = await prisma.userSubscription.findUnique({ where: { id: req.params.id } });
+  if (!s) return next(new ErrorHandler("Subscription not found!", 404));
+  if (s.status !== "active") return next(new ErrorHandler("Can only revoke active subscriptions.", 400));
+  const updated = await prisma.userSubscription.update({ where: { id: s.id }, data: { status: "cancelled", rejectionReason: req.body.reason || "Revoked by administrator" } });
+  return res.status(200).json({ success: true, message: "Subscription has been revoked successfully.", subscription: sub(updated) });
 });

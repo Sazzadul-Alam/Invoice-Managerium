@@ -1,0 +1,59 @@
+# Memo Book on the shared VPS. Lives in /opt/memobook. Every name is prefixed "memobook-" on purpose:
+# the VPS shares platform_internal with other projects, and bare names (api, web, minio, postgres) collide.
+services:
+  memobook-postgres:
+    image: postgres:16-alpine
+    container_name: memobook-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: memobook
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: memobook
+    volumes:
+      - memobook_pg:/var/lib/postgresql/data
+    networks: [memobook_internal]
+
+  memobook-minio:
+    image: minio/minio:latest
+    container_name: memobook-minio
+    restart: unless-stopped
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY}
+    volumes:
+      - memobook_minio:/data
+    networks: [memobook_internal, platform_internal]   # Caddy reaches it as memobook-minio:9000
+
+  memobook-api:
+    build: ../src/backend
+    container_name: memobook-api
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://memobook:${POSTGRES_PASSWORD}@memobook-postgres:5432/memobook?schema=public
+      MINIO_ENDPOINT: memobook-minio
+      MINIO_PORT: "9000"
+      MINIO_USE_SSL: "false"
+      PORT: "4000"
+    depends_on: [memobook-postgres, memobook-minio]
+    networks: [memobook_internal, platform_internal]
+
+  memobook-web:
+    build:
+      context: ../src/frontend
+      args:
+        VITE_API_BASE_URL: https://api.memobook.shop/api
+    container_name: memobook-web
+    restart: unless-stopped
+    networks: [platform_internal]
+
+networks:
+  memobook_internal:
+    driver: bridge
+  platform_internal:
+    external: true
+
+volumes:
+  memobook_pg:
+  memobook_minio:

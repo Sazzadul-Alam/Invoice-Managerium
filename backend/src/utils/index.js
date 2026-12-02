@@ -1,6 +1,6 @@
 const crypto = require("crypto");
 const jwt = require("jsonwebtoken");
-const User = require("../models/user.model");
+const prisma = require("../lib/prisma");
 const ErrorHandler = require("../helper/error.helper");
 
 // Generating a unique email verification token
@@ -87,7 +87,7 @@ async function getResetPasswordToken(user) {
 function nestCategories(categories) {
   // Initialize the map with each category
   const modifiedCategories = categories.map((category) => ({
-    ...category?._doc,
+    ...category,
     subcategories: [], // Add a subcategories array to each category
   }));
 
@@ -96,7 +96,7 @@ function nestCategories(categories) {
 
   // Populate the map with the categories by their IDs
   modifiedCategories.forEach((category) => {
-    categoryMap.set(category._id.toString(), category);
+    categoryMap.set(String(category.id), category);
   });
 
   // Initialize an array to hold the root categories

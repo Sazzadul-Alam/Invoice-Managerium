@@ -15,10 +15,7 @@ const createProductSchema = zod.object({
     .nonempty("Product name is required!"),
   varientId: zod.string("Varient id must be a string").trim().optional(),
   brandId: zod.string("Brand id must be a string").trim().optional(),
-  description: zod
-    .string("Product description must be a string")
-    .trim()
-    .nonempty("Product description is required!"),
+  description: zod.string("Product description must be a string").trim().optional(),
   price: zod.coerce
     .number("Product price must be number")
     .positive("Product price must be positive")
@@ -37,8 +34,7 @@ const createProductSchema = zod.object({
     .optional(),
   stock: zod.coerce
     .number("Stock must be number")
-    .positive("Stock must be positive")
-    .min(1, "Product stock is required!"),
+    .nonnegative("Stock must be 0 or more"),
   location: zod
     .enum([
       "All over BD",
@@ -67,10 +63,7 @@ const updateProductSchema = zod.object({
     .nonempty("Product name is required!"),
   varientId: zod.string("Varient id must be a string").trim().optional(),
   brandId: zod.string("Brand id must be a string").trim().optional(),
-  description: zod
-    .string("Product description must be a string")
-    .trim()
-    .nonempty("Product description is required!"),
+  description: zod.string("Product description must be a string").trim().optional(),
   price: zod.coerce
     .number("Product price must be number")
     .positive("Product price must be positive")
@@ -89,8 +82,7 @@ const updateProductSchema = zod.object({
     .optional(),
   stock: zod.coerce
     .number("Stock must be number")
-    .positive("Stock must be positive")
-    .min(1, "Product stock is required!"),
+    .nonnegative("Stock must be 0 or more"),
   featured: zod.enum(["true", "false"], "Invalid featured status").optional(),
   location: zod
     .enum([

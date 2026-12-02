@@ -25,8 +25,8 @@ const updatePlanSchema = createPlanSchema.partial();
 // ── User: purchase subscription ──
 const purchaseSubscriptionSchema = zod.object({
     planId: zod.string().nonempty("Plan ID is required!"),
-    billingCycleId: zod.string().nonempty("Billing Cycle ID is required!"),
-    paymentMethod: zod.enum(["bkash", "nagad", "card", "bank"]),
+    billingCycleId: zod.string().optional(), // omitted by the mobile app: server picks the default cycle
+    paymentMethod: zod.string().trim().toLowerCase().pipe(zod.enum(["bkash", "nagad", "rocket", "card", "bank"])),
     paymentReference: zod.string().trim().nonempty("Transaction ID is required!"),
 });
 

@@ -4,7 +4,7 @@ generator client {
 }
 
 datasource db {
-  provider = "mysql"
+  provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
@@ -252,7 +252,7 @@ model InvoiceItem {
   unitPrice Float
   total     Float
 
-  invoice   Invoice @relation(fields: [invoiceId], references: [id])
+  invoice   Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
 
   @@map("invoice_items")
 }
@@ -319,4 +319,14 @@ model UserSubscription {
   billingCycle     BillingCycle     @relation(fields: [billingCycleId], references: [id])
 
   @@map("user_subscriptions")
+}
+
+
+model Setting {
+  id        String   @id @default(cuid())
+  shutdown  String   @default("up")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("settings")
 }
