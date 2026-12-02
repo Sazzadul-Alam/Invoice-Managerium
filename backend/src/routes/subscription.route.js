@@ -23,6 +23,7 @@ subscriptionRouter.route("/my").get(authCheck, SubController.mySubscription);
 // ── Admin: plan CRUD ──
 subscriptionRouter
     .route("/admin/plans")
+    .get(authCheck, roleCheck("admin"), SubController.listAllPlans)
     .post(
         authCheck,
         roleCheck("admin"),

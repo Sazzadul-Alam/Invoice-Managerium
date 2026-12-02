@@ -107,6 +107,8 @@ model ProductImage {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
   @@map("product_images")
 }
 
@@ -161,6 +163,9 @@ model Product {
 
   shop          Shop?    @relation(fields: [shopId], references: [id])
   brand         Brand?   @relation(fields: [brandId], references: [id])
+  attribute     VarientAttribute? @relation(fields: [varientId], references: [id], onDelete: SetNull)
+  images        ProductImage[]
+  varients      Varient[]
 
   @@unique([shopId, slug])
   @@map("products")
@@ -176,6 +181,8 @@ model Varient {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
   @@map("varients")
 }
 
@@ -185,6 +192,8 @@ model VarientAttribute {
   value     String
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  products  Product[]
 
   @@map("varient_attributes")
 }

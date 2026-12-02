@@ -30,6 +30,12 @@ exports.listPlans = catchAsyncError(async (req, res) => {
   return res.status(200).json({ success: true, plans: plans.map(shape.plan) });
 });
 
+/** Admin: every plan, inactive included, so a deactivated plan can be reactivated. */
+exports.listAllPlans = catchAsyncError(async (req, res) => {
+  const plans = await prisma.subscriptionPlan.findMany({ orderBy: { sortOrder: "asc" } });
+  return res.status(200).json({ success: true, plans: plans.map(shape.plan) });
+});
+
 exports.getPlan = catchAsyncError(async (req, res, next) => {
   const plan = await prisma.subscriptionPlan.findUnique({ where: { id: req.params.id } });
   if (!plan) return next(new ErrorHandler("Plan not found!", 404));

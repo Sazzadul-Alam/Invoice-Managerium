@@ -226,7 +226,7 @@ class _SubsTabState extends State<SubsTab> {
     setState(() => loading = true);
     try {
       if (plansMode) {
-        plans = (await Api.get('/subscription/plans'))?['plans'] ?? [];
+        plans = (await Api.get('/subscription/admin/plans'))?['plans'] ?? [];
       } else {
         subs = (await Api.get('/subscription/admin/subscriptions'))?['subscriptions'] ?? [];
       }

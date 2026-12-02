@@ -52,7 +52,7 @@ export const adminApi = {
     ),
 
   listPlans: () =>
-    authedGet<{ success: boolean; plans: ApiPlan[] }>(`${SUB_BASE}/plans`),
+    authedGet<{ success: boolean; plans: ApiPlan[] }>(`${SUB_BASE}/admin/plans`),
 
   createPlan: (payload: Partial<ApiPlan>) =>
     authedPost<{ success: boolean; message: string; plan: ApiPlan }>(

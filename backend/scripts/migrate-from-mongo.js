@@ -9,6 +9,13 @@ const s = (v) => (v == null ? null : String(v));
 const d = (v) => (v ? new Date(v) : null);
 const str = (v, def = "") => (v == null ? def : String(v));
 const n = (v, def = 0) => (typeof v === "number" && isFinite(v) ? v : def);
+let clamped = 0;
+const int = (v, def = 0) => {
+  const r = Math.round(n(v, def));
+  if (Math.abs(r) <= 2147483647) return r;
+  clamped++;
+  return Math.sign(r) * 2147483647; // INT4 limit; only junk test values exceed it
+};
 const ts = (x) => ({ createdAt: d(x.createdAt) || new Date(), updatedAt: d(x.updatedAt) || d(x.createdAt) || new Date() });
 
 (async () => {
@@ -20,10 +27,10 @@ const ts = (x) => ({ createdAt: d(x.createdAt) || new Date(), updatedAt: d(x.upd
 
   async function load(name, coll, model, map, fk = {}) {
     const docs = await all(coll);
-    ids[name] = new Set(docs.map((x) => String(x._id)));
     let rows = docs.map(map);
     const before = rows.length;
     for (const [col, set] of Object.entries(fk)) rows = rows.filter((r) => r[col] == null || ids[set].has(r[col]));
+    ids[name] = new Set(rows.map((r) => r.id)); // only kept rows, so children of dropped orphans are dropped too
     const { count } = await prisma[model].createMany({ data: rows, skipDuplicates: true });
     report.push(`${name}: mongo=${before} inserted=${count} orphans=${before - rows.length}`);
   }
@@ -52,26 +59,26 @@ const ts = (x) => ({ createdAt: d(x.createdAt) || new Date(), updatedAt: d(x.upd
     };
   }, { ownerId: "users" });
 
-  await load("shopMembers", "shopmembers", "shopMember", (x) => ({
+  await load("shopMembers", "shop_members", "shopMember", (x) => ({
     id: s(x._id), shopId: s(x.shopId), userId: s(x.userId), role: str(x.role, "moderator"),
     canCreateProduct: x.permissions?.canCreateProduct !== false, canCreateInvoice: x.permissions?.canCreateInvoice !== false,
     canViewReports: !!x.permissions?.canViewReports, canManageOrders: x.permissions?.canManageOrders !== false,
     invitedBy: s(x.invitedBy), status: str(x.status, "active"), ...ts(x),
   }), { shopId: "shops", userId: "users" });
 
-  await load("plans", "subscriptionplans", "subscriptionPlan", (x) => ({
+  await load("plans", "subscription_plans", "subscriptionPlan", (x) => ({
     id: s(x._id), name: str(x.name), slug: str(x.slug), description: str(x.description), price: n(x.price),
     maxShops: n(x.maxShops, 1), maxModeratorsPerShop: n(x.maxModeratorsPerShop), maxProductsPerShop: n(x.maxProductsPerShop, 10), maxInvoicesPerMonth: n(x.maxInvoicesPerMonth, 20),
     featReceiptCustom: !!x.features?.receiptCustomization, featExportPdf: !!x.features?.exportPdf, featAnalytics: !!x.features?.analytics,
     isActive: x.isActive !== false, sortOrder: n(x.sortOrder), deactivatedAt: d(x.deactivatedAt), ...ts(x),
   }));
 
-  await load("cycles", "billingcycles", "billingCycle", (x) => ({
+  await load("cycles", "billing_cycles", "billingCycle", (x) => ({
     id: s(x._id), name: str(x.name), durationInMonths: n(x.durationInMonths, 1), discountAmount: n(x.discountAmount),
     isActive: x.isActive !== false, sortOrder: n(x.sortOrder), deactivatedAt: d(x.deactivatedAt), ...ts(x),
   }));
 
-  await load("subscriptions", "usersubscriptions", "userSubscription", (x) => ({
+  await load("subscriptions", "user_subscriptions", "userSubscription", (x) => ({
     id: s(x._id), userId: s(x.userId), planId: s(x.planId), billingCycleId: s(x.billingCycleId), status: str(x.status, "pending"),
     paymentMethod: str(x.paymentMethod), paymentReference: str(x.paymentReference), paymentAmount: n(x.paymentAmount),
     startDate: d(x.startDate), endDate: d(x.endDate), approvedBy: s(x.approvedBy), approvedAt: d(x.approvedAt), rejectionReason: str(x.rejectionReason), ...ts(x),
@@ -106,17 +113,17 @@ const ts = (x) => ({ createdAt: d(x.createdAt) || new Date(), updatedAt: d(x.upd
     return {
       id: s(x._id), name: str(x.name), shopId: s(x.shopId), slug, varientId: s(x.varientId), brandId: s(x.brandId), description: str(x.description),
       price: n(x.price), previousPrice: x.previousPrice ?? null, extraPrice: x.extraPrice ?? null, buyingPrice: x.buyingPrice ?? null,
-      stock: Math.round(n(x.stock)), sold: Math.round(n(x.sold)), rating: n(x.rating), location: str(x.location, "All over BD"),
+      stock: int(x.stock), sold: int(x.sold), rating: n(x.rating), location: str(x.location, "All over BD"),
       featured: !!x.featured, freeDelivery: !!x.freeDelivery, isDemo: !!x.isDemo, status: str(x.status, "active"), ...ts(x),
     };
   }, { shopId: "shops", varientId: "attributes", brandId: "brands" });
 
   await load("productImages", "productimages", "productImage", (x) => ({ id: s(x._id), productId: s(x.productId), image: str(x.image), ...ts(x) }), { productId: "products" });
-  await load("varients", "varients", "varient", (x) => ({ id: s(x._id), productId: s(x.productId), sku: str(x.sku), price: n(x.price), stock: Math.round(n(x.stock)), image: str(x.image), ...ts(x) }), { productId: "products" });
+  await load("varients", "varients", "varient", (x) => ({ id: s(x._id), productId: s(x.productId), sku: str(x.sku), price: n(x.price), stock: int(x.stock), image: str(x.image), ...ts(x) }), { productId: "products" });
 
   await load("customers", "customers", "customer", (x) => ({
     id: s(x._id), shopId: s(x.shopId), ownerId: s(x.ownerId), createdBy: s(x.createdBy), name: str(x.name), phone: str(x.phone), email: str(x.email), address: str(x.address),
-    totalInvoices: Math.round(n(x.totalInvoices)), totalSpent: n(x.totalSpent), ...ts(x),
+    totalInvoices: int(x.totalInvoices), totalSpent: n(x.totalSpent), ...ts(x),
   }), { shopId: "shops", ownerId: "users", createdBy: "users" });
 
   // invoices + embedded items
@@ -133,12 +140,15 @@ const ts = (x) => ({ createdAt: d(x.createdAt) || new Date(), updatedAt: d(x.upd
       notes: s(x.notes), status: str(x.status, "issued"), is_deleted: !!x.is_deleted, ...ts(x),
     })),
   });
-  const items = okInv.flatMap((x) => (x.items || []).map((i) => ({ invoiceId: s(x._id), name: str(i.name), quantity: Math.round(n(i.quantity, 1)), unitPrice: n(i.unitPrice), total: n(i.total) })));
+  // items have generated ids (skipDuplicates cannot dedupe): only fill invoices that have none yet
+  const hasItems = new Set((await prisma.invoiceItem.findMany({ distinct: ["invoiceId"], select: { invoiceId: true } })).map((r) => r.invoiceId));
+  const items = okInv.filter((x) => !hasItems.has(String(x._id))).flatMap((x) => (x.items || []).map((i) => ({ invoiceId: s(x._id), name: str(i.name), quantity: int(i.quantity, 1), unitPrice: n(i.unitPrice), total: n(i.total) })));
   const itr = await prisma.invoiceItem.createMany({ data: items, skipDuplicates: true });
   report.push(`invoices: mongo=${invs.length} inserted=${ir.count} orphans=${invs.length - okInv.length}; items inserted=${itr.count}/${items.length}`);
 
   await load("settings", "settings", "setting", (x) => ({ id: s(x._id), shutdown: str(x.shutdown, "up"), ...ts(x) }));
 
+  report.push(`int values capped at INT4 max: ${clamped}`);
   console.log(report.join("\n"));
   await mongo.close();
   await prisma.$disconnect();
