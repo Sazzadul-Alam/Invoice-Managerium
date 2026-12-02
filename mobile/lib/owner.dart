@@ -1,7 +1,10 @@
 // Owner shell (bottom tabs) + Products, Plans, Profile, Shop setup.
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:http_parser/http_parser.dart';
+import 'package:intl/intl.dart';
 import 'package:image_picker/image_picker.dart';
 import 'core.dart';
 import 'invoices.dart';
@@ -66,6 +69,7 @@ class _OwnerShellState extends State<OwnerShell> {
 }
 
 // ── Products ────────────────────────────────────────────────────────────────
+// Web parity: server-side search, pages of 10, Active/Inactive status, up to 10 images.
 class ProductsTab extends StatefulWidget {
   const ProductsTab({super.key});
   @override
@@ -73,39 +77,66 @@ class ProductsTab extends StatefulWidget {
 }
 
 class _ProductsTabState extends State<ProductsTab> {
-  List<Map> products = [];
-  bool loading = true;
+  static const pageSize = 10;
+  List<Map> products = [], demos = [];
+  bool loading = true, loadingMore = false, hasMore = false;
+  int page = 1, own = 0, max = 10;
   String? shopId;
-  int max = 10;
-  String planName = 'Free';
+  String planName = 'Free', query = '';
+  bool paid = false;
+  Timer? _debounce;
+  final scroll = ScrollController();
 
   @override
   void initState() {
     super.initState();
+    scroll.addListener(() {
+      if (scroll.position.pixels > scroll.position.maxScrollExtent - 200 && hasMore && !loadingMore && !loading) fetch(more: true);
+    });
     load();
   }
 
-  int get own => products.where((p) => p['isDemo'] != true).length;
-
   Future<void> load() async {
     try {
-      final shop = await loadShop();
-      shopId = shop?['_id'];
-      products = await loadProducts(shopId);
-      try {
-        final plan = (await Api.get('/subscription/my'))?['subscription']?['planId'];
-        max = (plan?['maxProductsPerShop'] ?? 15) as int;
-        planName = plan?['name'] ?? 'Free Plan';
-      } catch (_) {}
+      shopId = (await loadShop())?['_id'];
+      final sub = (await Api.get('/subscription/my'))?['subscription'];
+      final plan = sub?['status'] == 'active' ? sub['planId'] : null;
+      max = (plan?['maxProductsPerShop'] ?? 10) as int;
+      planName = plan?['name'] ?? 'Free Plan';
+      paid = ((plan?['price'] ?? 0) as num) > 0;
     } catch (e) {
       if (mounted) toast(context, e.toString(), error: true);
     }
-    if (mounted) setState(() => loading = false);
+    await fetch();
+  }
+
+  Future<void> fetch({bool more = false}) async {
+    if (shopId == null) {
+      if (mounted) setState(() => loading = false);
+      return;
+    }
+    final target = more ? page + 1 : 1;
+    setState(() => more ? loadingMore = true : loading = true);
+    try {
+      final q = query.trim().isEmpty ? '' : '&name=${Uri.encodeComponent(query.trim())}';
+      final r = await Api.get('/product/all?shopId=$shopId&page=$target&limit=$pageSize$q');
+      final list = _list(r).cast<Map>();
+      final total = (r?['total'] as num?)?.toInt() ?? list.length;
+      if (q.isEmpty) own = total;
+      page = target;
+      hasMore = target * pageSize < total;
+      products = more ? [...products, ...list] : list;
+      // web shows demo products only to paid plans, on the first page, without a search
+      if (!more) demos = paid && q.isEmpty ? _list(await Api.get('/product/all?demoOnly=true')).cast<Map>() : [];
+    } catch (e) {
+      if (mounted) toast(context, e.toString(), error: true);
+    }
+    if (mounted) setState(() { loading = false; loadingMore = false; });
   }
 
   void openForm([Map? p]) {
     if (!online.value) return toast(context, 'Internet required', error: true);
-    if (p == null && own >= max) {
+    if (p == null && max != -1 && own >= max) {
       showDialog(
         context: context,
         builder: (_) => AlertDialog(
@@ -116,14 +147,13 @@ class _ProductsTabState extends State<ProductsTab> {
       );
       return;
     }
-    if (p != null && p['isDemo'] == true) return toast(context, 'Demo products cannot be edited');
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: kBg,
       builder: (_) => _ProductForm(product: p, shopId: shopId, onSaved: () {
         toast(context, p == null ? 'Product added successfully' : 'Product updated successfully');
-        load();
+        fetch();
       }),
     );
   }
@@ -134,60 +164,85 @@ class _ProductsTabState extends State<ProductsTab> {
     try {
       await Api.delete('/product/${p['_id']}');
       if (mounted) toast(context, 'Product deleted');
-      load();
+      fetch();
     } catch (e) {
       if (mounted) toast(context, e.toString(), error: true);
     }
+  }
+
+  Widget card(Map p) {
+    final demo = p['isDemo'] == true;
+    final inactive = p['status'] == 'inactive';
+    final v = (p['varient'] as List?)?.isNotEmpty == true ? p['varient'][0] : null;
+    final stock = (p['stock'] ?? 0) as num;
+    return AppCard(
+      padding: const EdgeInsets.all(10),
+      child: Row(children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: SizedBox(
+            width: 56, height: 56,
+            child: (p['images'] as List?)?.isNotEmpty == true
+                ? Image.network(p['images'][0]['image'], fit: BoxFit.cover, errorBuilder: (_, _, _) => const Icon(Icons.image_outlined, color: kOutline))
+                : Container(color: kSurfaceLow, child: const Icon(Icons.image_outlined, color: kOutline)),
+          ),
+        ),
+        const SizedBox(width: 12),
+        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Flexible(child: Text(p['name'] ?? '', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600))),
+            if (demo) ...[const SizedBox(width: 6), const Pill('DEMO', variant: 'demo')],
+            if (inactive) ...[const SizedBox(width: 6), const Pill('INACTIVE', variant: 'neutral')],
+          ]),
+          if (v != null) Text('${v['name']}: ${v['value']}', style: const TextStyle(color: kOutline, fontSize: 12)),
+          Text(taka(p['price'] ?? 0), style: const TextStyle(color: kPrimary, fontWeight: FontWeight.w700)),
+          Text(stock <= 0 ? 'Out of stock' : 'Stock: $stock', style: TextStyle(color: stock <= 0 ? kError : kOutline, fontSize: 12)),
+        ])),
+        if (!demo) ...[
+          IconButton(icon: const Icon(Icons.edit_outlined, color: kPrimary), onPressed: () => openForm(p)),
+          IconButton(icon: const Icon(Icons.delete_outline, color: kError), onPressed: () => remove(p)),
+        ],
+      ]),
+    );
   }
 
   @override
   Widget build(BuildContext context) => Scaffold(
         backgroundColor: kBg,
         floatingActionButton: FloatingActionButton(backgroundColor: kPrimary, foregroundColor: Colors.white, onPressed: () => openForm(), child: const Icon(Icons.add)),
-        body: loading
-            ? const Center(child: CircularProgressIndicator(color: kPrimary))
-            : refreshList(onRefresh: load, children: [
-                AppCard(
-                  child: Row(children: [
-                    Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      Text(planName, style: headline(16)),
-                      Text('$own of $max products used', style: const TextStyle(color: kOutline, fontSize: 12)),
-                    ])),
-                    Pill(own >= max ? 'Limit Reached' : '${max - own} Left', variant: own >= max ? 'error' : 'primary'),
-                  ]),
-                ),
-                if (products.isEmpty)
-                  const Padding(padding: EdgeInsets.all(40), child: Center(child: Text('No products yet\nAdd your first product to generate invoices', textAlign: TextAlign.center, style: TextStyle(color: kOutline)))),
-                for (final p in products)
-                  AppCard(
-                    padding: const EdgeInsets.all(10),
-                    child: Row(children: [
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(8),
-                        child: SizedBox(
-                          width: 56, height: 56,
-                          child: (p['images'] as List?)?.isNotEmpty == true
-                              ? Image.network(p['images'][0]['image'], fit: BoxFit.cover, errorBuilder: (_, _, _) => const Icon(Icons.image_outlined, color: kOutline))
-                              : Container(color: kSurfaceLow, child: const Icon(Icons.image_outlined, color: kOutline)),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                        Row(children: [
-                          Flexible(child: Text(p['name'] ?? '', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600))),
-                          if (p['isDemo'] == true) ...[const SizedBox(width: 6), const Pill('DEMO', variant: 'demo')],
-                        ]),
-                        Text(taka(p['price'] ?? 0), style: const TextStyle(color: kPrimary, fontWeight: FontWeight.w700)),
-                        Text('Stock: ${p['stock'] ?? 0}', style: const TextStyle(color: kOutline, fontSize: 12)),
-                      ])),
-                      if (p['isDemo'] != true) ...[
-                        IconButton(icon: const Icon(Icons.edit_outlined, color: kPrimary), onPressed: () => openForm(p)),
-                        IconButton(icon: const Icon(Icons.delete_outline, color: kError), onPressed: () => remove(p)),
-                      ],
-                    ]),
-                  ),
-                const SizedBox(height: 70),
+        body: RefreshIndicator(
+          color: kPrimary,
+          onRefresh: load,
+          child: ListView(controller: scroll, physics: const AlwaysScrollableScrollPhysics(), padding: const EdgeInsets.all(16), children: [
+            AppCard(
+              child: Row(children: [
+                Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(planName, style: headline(16)),
+                  Text(max == -1 ? '$own products (unlimited)' : '$own of $max products used', style: const TextStyle(color: kOutline, fontSize: 12)),
+                ])),
+                if (max != -1) Pill(own >= max ? 'Limit Reached' : '${max - own} Left', variant: own >= max ? 'error' : 'primary'),
               ]),
+            ),
+            TextField(
+              decoration: const InputDecoration(hintText: 'Search products by name...', prefixIcon: Icon(Icons.search)),
+              onChanged: (v) {
+                query = v;
+                _debounce?.cancel();
+                _debounce = Timer(const Duration(milliseconds: 400), fetch);
+              },
+            ),
+            const SizedBox(height: 12),
+            if (loading) const Padding(padding: EdgeInsets.all(30), child: Center(child: CircularProgressIndicator(color: kPrimary))),
+            if (!loading && products.isEmpty && demos.isEmpty)
+              Padding(
+                padding: const EdgeInsets.all(40),
+                child: Center(child: Text(query.isEmpty ? 'No products yet\nAdd your first product to generate invoices' : 'No products match "$query"', textAlign: TextAlign.center, style: const TextStyle(color: kOutline))),
+              ),
+            if (!loading) for (final p in [...products, ...demos]) card(p),
+            if (loadingMore) const Center(child: Padding(padding: EdgeInsets.all(12), child: CircularProgressIndicator(color: kPrimary))),
+            const SizedBox(height: 70),
+          ]),
+        ),
       );
 }
 
@@ -206,45 +261,44 @@ class _ProductFormState extends State<_ProductForm> {
   late final buying = TextEditingController(text: widget.product?['buyingPrice']?.toString());
   late final stock = TextEditingController(text: widget.product?['stock']?.toString());
   late final desc = TextEditingController(text: widget.product?['description']);
-  XFile? image;
+  late String status = widget.product?['status'] ?? 'active';
+  List<XFile> images = [];
   Map<String, String?> err = {};
   bool saving = false;
 
   Future<void> pick() async {
-    final f = await ImagePicker().pickImage(source: ImageSource.gallery, maxWidth: 800, imageQuality: 70);
-    if (f != null) setState(() => image = f);
+    final f = await ImagePicker().pickMultiImage(maxWidth: 1280, imageQuality: 75, limit: 10);
+    if (f.isNotEmpty) setState(() => images = f.take(10).toList());
   }
 
   Future<void> save() async {
     setState(() => err = {
           'name': name.text.trim().isEmpty ? 'Product name is required' : null,
-          'price': double.tryParse(price.text.trim()) == null ? 'Enter a valid price' : null,
-          'stock': stock.text.trim().isNotEmpty && double.tryParse(stock.text.trim()) == null ? 'Stock must be a number' : null,
+          'price': (double.tryParse(price.text.trim()) ?? 0) <= 0 ? 'Enter a valid price' : null,
+          'stock': stock.text.trim().isNotEmpty && int.tryParse(stock.text.trim()) == null ? 'Stock must be a whole number' : null,
         });
     if (err.values.any((e) => e != null)) return;
     if (widget.product == null && widget.shopId == null) return toast(context, 'Please set up a shop first', error: true);
     setState(() => saving = true);
     try {
-      final body = <String, dynamic>{
+      final edit = widget.product != null;
+      final fields = <String, String>{
         'name': name.text.trim(),
-        'price': double.parse(price.text.trim()),
-        if (buying.text.trim().isNotEmpty) 'buyingPrice': double.tryParse(buying.text.trim()),
-        'stock': double.tryParse(stock.text.trim()) ?? 0,
-        if (desc.text.trim().isNotEmpty) 'description': desc.text.trim(),
+        'price': price.text.trim(),
+        if (buying.text.trim().isNotEmpty) 'buyingPrice': buying.text.trim(),
+        'stock': stock.text.trim().isEmpty ? '0' : stock.text.trim(),
+        'description': desc.text.trim(),
+        if (edit) 'status': status,
+        if (!edit) 'shopId': widget.shopId!,
       };
-      if (widget.product != null) {
-        await Api.put('/product/${widget.product!['_id']}', body);
-      } else if (image != null) {
-        await Api.request('POST', '/product/create', multipart: (uri) {
-          final r = http.MultipartRequest('POST', uri);
-          body.forEach((k, v) => r.fields[k] = v.toString());
-          r.fields['shopId'] = widget.shopId!;
-          r.files.add(http.MultipartFile.fromBytes('image', File(image!.path).readAsBytesSync(), filename: image!.name));
-          return r;
-        });
-      } else {
-        await Api.post('/product/create', {...body, 'shopId': widget.shopId});
-      }
+      // multipart for create and edit: server field "images", up to 10 (edit appends)
+      await Api.request(edit ? 'PUT' : 'POST', edit ? '/product/${widget.product!['_id']}' : '/product/create', multipart: (uri) {
+        final r = http.MultipartRequest(edit ? 'PUT' : 'POST', uri)..fields.addAll(fields);
+        for (final img in images) {
+          r.files.add(http.MultipartFile.fromBytes('images', File(img.path).readAsBytesSync(), filename: img.name, contentType: _mime(img.name)));
+        }
+        return r;
+      });
       if (!mounted) return;
       Navigator.pop(context);
       widget.onSaved();
@@ -256,38 +310,74 @@ class _ProductFormState extends State<_ProductForm> {
   }
 
   @override
-  Widget build(BuildContext context) => Padding(
-        padding: EdgeInsets.fromLTRB(16, 16, 16, MediaQuery.of(context).viewInsets.bottom + 16),
-        child: SingleChildScrollView(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            Text(widget.product == null ? 'Add New Product' : 'Edit Product', style: headline()),
-            const SizedBox(height: 12),
-            if (widget.product == null)
-              InkWell(
-                onTap: pick,
-                child: Container(
-                  height: 110, margin: const EdgeInsets.only(bottom: 14),
-                  decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(10), border: Border.all(color: kOutlineVar)),
-                  child: image == null
-                      ? const Column(mainAxisAlignment: MainAxisAlignment.center, children: [Icon(Icons.camera_alt_outlined, color: kPrimary, size: 28), Text('Upload Image (auto compressed)')])
-                      : ClipRRect(borderRadius: BorderRadius.circular(10), child: Image.file(File(image!.path), fit: BoxFit.cover, width: double.infinity)),
-                ),
-              ),
-            Field('Product Name *', name, error: err['name']),
-            Row(children: [
-              Expanded(child: Field('Price *', price, keyboard: TextInputType.number, error: err['price'])),
-              const SizedBox(width: 10),
-              Expanded(child: Field('Buying Price', buying, keyboard: TextInputType.number)),
-            ]),
-            Field('Stock', stock, keyboard: TextInputType.number, error: err['stock']),
-            Field('Description', desc, maxLines: 3),
-            Busy(widget.product == null ? 'Add Product' : 'Save Changes', loading: saving, onPressed: save),
+  Widget build(BuildContext context) {
+    final existing = (widget.product?['images'] as List?) ?? [];
+    return Padding(
+      padding: EdgeInsets.fromLTRB(16, 16, 16, MediaQuery.of(context).viewInsets.bottom + 16),
+      child: SingleChildScrollView(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Text(widget.product == null ? 'Add New Product' : 'Edit Product', style: headline()),
+          const SizedBox(height: 12),
+          if (existing.isNotEmpty && images.isEmpty)
+            SizedBox(
+              height: 64,
+              child: ListView(scrollDirection: Axis.horizontal, children: [
+                for (final i in existing)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: ClipRRect(borderRadius: BorderRadius.circular(8), child: Image.network(i['image'], width: 64, height: 64, fit: BoxFit.cover, errorBuilder: (_, _, _) => const SizedBox(width: 64))),
+                  ),
+              ]),
+            ),
+          const SizedBox(height: 6),
+          InkWell(
+            onTap: pick,
+            child: Container(
+              height: images.isEmpty ? 90 : 110,
+              margin: const EdgeInsets.only(bottom: 14),
+              decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(10), border: Border.all(color: kOutlineVar)),
+              child: images.isEmpty
+                  ? Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                      const Icon(Icons.add_photo_alternate_outlined, color: kPrimary, size: 28),
+                      Text(widget.product == null ? 'Add images (up to 10)' : 'Add more images (up to 10)'),
+                    ])
+                  : ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.all(8), children: [
+                      for (final img in images)
+                        Padding(padding: const EdgeInsets.only(right: 6), child: ClipRRect(borderRadius: BorderRadius.circular(8), child: Image.file(File(img.path), width: 94, fit: BoxFit.cover))),
+                    ]),
+            ),
+          ),
+          Field('Product Name *', name, error: err['name']),
+          Row(children: [
+            Expanded(child: Field('Price *', price, keyboard: TextInputType.number, error: err['price'])),
+            const SizedBox(width: 10),
+            Expanded(child: Field('Buying Price', buying, keyboard: TextInputType.number)),
           ]),
-        ),
-      );
+          Field('Stock', stock, keyboard: TextInputType.number, error: err['stock']),
+          Field('Description', desc, maxLines: 3),
+          if (widget.product != null) ...[
+            const Text('Status', style: TextStyle(fontWeight: FontWeight.w600)),
+            const SizedBox(height: 6),
+            SegmentedButton<String>(
+              segments: const [ButtonSegment(value: 'active', label: Text('Active')), ButtonSegment(value: 'inactive', label: Text('Inactive'))],
+              selected: {status},
+              onSelectionChanged: (s) => setState(() => status = s.first),
+            ),
+            const SizedBox(height: 14),
+          ],
+          Busy(widget.product == null ? 'Add Product' : 'Save Changes', loading: saving, onPressed: save),
+        ]),
+      ),
+    );
+  }
 }
 
+MediaType _mime(String name) => name.toLowerCase().endsWith('.png') ? MediaType('image', 'png') : MediaType('image', 'jpeg');
+
 // ── Plans ───────────────────────────────────────────────────────────────────
+// Web parity: choose billing cycle, pay via bKash, submit sender number + transaction ID.
+const kBkashNumber = '01976373291';
+
 class PlansTab extends StatefulWidget {
   const PlansTab({super.key});
   @override
@@ -295,8 +385,8 @@ class PlansTab extends StatefulWidget {
 }
 
 class _PlansTabState extends State<PlansTab> {
-  List plans = [];
-  Map? sub;
+  List plans = [], cycles = [];
+  Map? sub, cycle;
   bool loading = true;
 
   @override
@@ -309,6 +399,8 @@ class _PlansTabState extends State<PlansTab> {
     try {
       final r = await Api.get('/subscription/plans');
       plans = (r is Map ? r['plans'] : r) as List? ?? [];
+      cycles = (await Api.get('/billing-cycle/all?activeOnly=true'))?['billingCycles'] as List? ?? [];
+      cycle = cycles.cast<Map?>().firstWhere((c) => c?['_id'] == cycle?['_id'], orElse: () => cycles.isEmpty ? null : cycles.first as Map);
       sub = (await Api.get('/subscription/my'))?['subscription'] as Map?;
     } catch (e) {
       if (mounted) toast(context, e.toString(), error: true);
@@ -316,11 +408,13 @@ class _PlansTabState extends State<PlansTab> {
     if (mounted) setState(() => loading = false);
   }
 
+  num total(Map p) => ((p['price'] ?? 0) as num) * ((cycle?['durationInMonths'] ?? 1) as num) - ((cycle?['discountAmount'] ?? 0) as num);
+
   void purchase(Map plan) {
     if (!online.value) return toast(context, 'Internet required to purchase a plan', error: true);
-    String method = 'bKash';
-    final ref = TextEditingController();
-    String? err;
+    if (cycle == null) return toast(context, 'No billing cycle available. Please try again later.', error: true);
+    final mobile = TextEditingController(), trx = TextEditingController();
+    Map<String, String?> err = {};
     bool busy = false;
     showModalBottomSheet(
       context: context,
@@ -330,25 +424,36 @@ class _PlansTabState extends State<PlansTab> {
         builder: (ctx, set) => Padding(
           padding: EdgeInsets.fromLTRB(16, 16, 16, MediaQuery.of(ctx).viewInsets.bottom + 16),
           child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            Text('Purchase ${plan['name']}', style: headline()),
-            const SizedBox(height: 6),
-            Text('Send ${taka(plan['price'] ?? 0)} via your payment method, then enter the transaction ID.', style: const TextStyle(color: kOutline)),
+            Text('Upgrade to ${plan['name']}', style: headline()),
+            const SizedBox(height: 4),
+            Text('${cycle!['name']} · ${taka(total(plan))}', style: headline(16, kPrimary)),
             const SizedBox(height: 12),
-            SegmentedButton<String>(
-              segments: [for (final m in ['bKash', 'Nagad', 'Rocket']) ButtonSegment(value: m, label: Text(m))],
-              selected: {method},
-              onSelectionChanged: (s) => set(() => method = s.first),
+            const AppCard(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('To continue, please send money to:', style: TextStyle(fontWeight: FontWeight.w600)),
+                SizedBox(height: 4),
+                SelectableText('• bKash: $kBkashNumber'),
+                SizedBox(height: 4),
+                Text('and provide the transaction details below.', style: TextStyle(color: kOutline, fontSize: 12)),
+              ]),
             ),
-            const SizedBox(height: 14),
-            Field('Transaction ID / Reference', ref, error: err),
+            Field('Mobile Number *', mobile, keyboard: TextInputType.phone, hint: 'e.g. 017...', error: err['mobile']),
+            Field('Transaction ID *', trx, hint: 'e.g. TRXR123456', error: err['trx']),
             Busy('Submit Payment', loading: busy, onPressed: () async {
-              if (ref.text.trim().isEmpty) return set(() => err = 'Transaction ID / Reference is required');
-              set(() { err = null; busy = true; });
+              set(() => err = {
+                    'mobile': mobile.text.trim().isEmpty ? 'Mobile number is required' : null,
+                    'trx': trx.text.trim().isEmpty ? 'Transaction ID is required' : null,
+                  });
+              if (err.values.any((e) => e != null)) return;
+              set(() => busy = true);
               try {
-                await Api.post('/subscription/purchase', {'planId': plan['_id'], 'paymentMethod': method, 'paymentReference': ref.text.trim()});
+                await Api.post('/subscription/purchase', {
+                  'planId': plan['_id'], 'billingCycleId': cycle!['_id'], 'paymentMethod': 'bkash',
+                  'paymentReference': '${mobile.text.trim()} - ${trx.text.trim()}',
+                });
                 if (!ctx.mounted) return;
                 Navigator.pop(ctx);
-                toast(context, 'Subscription request submitted for approval!');
+                toast(context, 'Upgrade requested successfully. Waiting for admin approval.');
                 load();
               } catch (e) {
                 if (ctx.mounted) toast(ctx, e.toString(), error: true);
@@ -362,56 +467,94 @@ class _PlansTabState extends State<PlansTab> {
   }
 
   @override
-  Widget build(BuildContext context) => loading
-      ? const Center(child: CircularProgressIndicator(color: kPrimary))
-      : refreshList(onRefresh: load, children: [
-          if (sub != null)
+  Widget build(BuildContext context) {
+    final active = sub?['status'] == 'active';
+    final pending = sub?['status'] == 'pending';
+    return loading
+        ? const Center(child: CircularProgressIndicator(color: kPrimary))
+        : refreshList(onRefresh: load, children: [
             AppCard(
               child: Row(children: [
-                const Icon(Icons.verified_user, color: Color(0xFF16A34A)),
+                Icon(active ? Icons.verified_user : Icons.person_outline, color: active ? const Color(0xFF16A34A) : kOutline),
                 const SizedBox(width: 10),
                 Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  const Text('Current Subscription', style: TextStyle(color: kOutline, fontSize: 12)),
-                  Text(sub!['planId']?['name'] ?? 'Active Plan', style: headline(16)),
+                  const Text('Current Plan', style: TextStyle(color: kOutline, fontSize: 12)),
+                  Text(active ? (sub!['planId']?['name'] ?? 'Active Plan') : 'Free', style: headline(16)),
+                  if (active && sub!['endDate'] != null)
+                    Text('Valid until ${DateFormat('dd MMM yyyy').format(DateTime.parse(sub!['endDate']).toLocal())}', style: const TextStyle(color: kOutline, fontSize: 12)),
+                  if (pending) Text('${sub!['planId']?['name'] ?? 'Upgrade'} request is waiting for admin approval', style: const TextStyle(color: Color(0xFFB45309), fontSize: 12)),
                 ])),
-                Pill((sub!['status'] ?? '').toString().toUpperCase(), variant: sub!['status'] == 'active' ? 'success' : 'warning'),
+                if (active) const Pill('ACTIVE', variant: 'success'),
+                if (pending) const Pill('PENDING', variant: 'warning'),
               ]),
             ),
-          Text('Available Upgrade Plans', style: headline(16)),
-          const SizedBox(height: 10),
-          for (final p in plans)
-            Builder(builder: (_) {
-              final current = sub?['planId']?['_id'] == p['_id'];
-              final pdf = p['features']?['exportPdf'] == true;
-              return AppCard(
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Row(children: [Expanded(child: Text(p['name'] ?? '', style: headline(18))), if (current) const Pill('Current Plan', variant: 'success')]),
-                  if ((p['description'] ?? '').toString().isNotEmpty) Text(p['description'], style: const TextStyle(color: kOutline)),
-                  const SizedBox(height: 8),
-                  Text('${taka(p['price'] ?? 0)} / month', style: headline(24, kPrimary)),
-                  const SizedBox(height: 8),
-                  _feat('Up to ${p['maxProductsPerShop']} Products', true),
-                  _feat('Up to ${p['maxInvoicesPerMonth']} Invoices / month', true),
-                  _feat('PDF & Thermal Print Receipt', pdf),
-                  const SizedBox(height: 12),
-                  SizedBox(
-                    width: double.infinity,
-                    child: current
-                        ? OutlinedButton(onPressed: null, child: const Text('Current Active'))
-                        : FilledButton(onPressed: () => purchase(p), child: Text('Upgrade to ${p['name']}')),
+            if (cycles.isNotEmpty) ...[
+              Text('Billing Cycle', style: headline(16)),
+              const SizedBox(height: 8),
+              Wrap(spacing: 6, runSpacing: 6, children: [
+                for (final c in cycles)
+                  ChoiceChip(
+                    label: Text((c['discountAmount'] ?? 0) > 0 ? '${c['name']} (৳${c['discountAmount']} off)' : '${c['name']}'),
+                    selected: cycle?['_id'] == c['_id'],
+                    onSelected: (_) => setState(() => cycle = c),
                   ),
-                ]),
-              );
-            }),
-        ]);
+              ]),
+              const SizedBox(height: 12),
+            ],
+            Text('Available Plans', style: headline(16)),
+            const SizedBox(height: 10),
+            if (plans.isEmpty) const Padding(padding: EdgeInsets.all(30), child: Center(child: Text('No plans available.', style: TextStyle(color: kOutline)))),
+            for (final p in plans) planCard(p, active, pending),
+          ]);
+  }
+
+  Widget planCard(Map p, bool active, bool pending) {
+    final free = (p['price'] ?? 0) == 0;
+    final current = active ? sub?['planId']?['_id'] == p['_id'] : free;
+    final original = ((p['price'] ?? 0) as num) * ((cycle?['durationInMonths'] ?? 1) as num);
+    final hasDiscount = !free && (cycle?['discountAmount'] ?? 0) > 0;
+    return AppCard(
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [Expanded(child: Text(p['name'] ?? '', style: headline(18))), if (current) const Pill('Current Plan', variant: 'success')]),
+        if ((p['description'] ?? '').toString().isNotEmpty) Text(p['description'], style: const TextStyle(color: kOutline)),
+        const SizedBox(height: 8),
+        if (free)
+          Text('Free', style: headline(24, kPrimary))
+        else
+          Wrap(crossAxisAlignment: WrapCrossAlignment.end, children: [
+            Text(taka(total(p)), style: headline(24, kPrimary)),
+            Text(' /${(cycle?['name'] ?? 'mo').toString().toLowerCase()}', style: const TextStyle(color: kOutline)),
+            if (hasDiscount) ...[const SizedBox(width: 8), Text(taka(original), style: const TextStyle(color: kOutline, decoration: TextDecoration.lineThrough))],
+          ]),
+        const SizedBox(height: 8),
+        _feat('Up to ${p['maxShops'] ?? 1} Shop(s)', true),
+        _feat(p['maxProductsPerShop'] == -1 ? 'Unlimited Products' : 'Up to ${p['maxProductsPerShop']} Products', true),
+        _feat(p['maxInvoicesPerMonth'] == -1 ? 'Unlimited Invoices' : 'Up to ${p['maxInvoicesPerMonth']} Invoices / month', true),
+        _feat('${p['maxModeratorsPerShop'] ?? 0} Moderator(s) per shop', (p['maxModeratorsPerShop'] ?? 0) > 0),
+        _feat('PDF & Thermal Print Receipt', p['features']?['exportPdf'] == true),
+        const SizedBox(height: 12),
+        SizedBox(
+          width: double.infinity,
+          child: current || free
+              ? OutlinedButton(onPressed: null, child: Text(current ? 'Current Plan' : 'Free'))
+              : FilledButton(onPressed: pending ? null : () => purchase(p), child: Text(pending ? 'Request pending' : 'Upgrade to ${p['name']}')),
+        ),
+      ]),
+    );
+  }
 
   Widget _feat(String t, bool on) => Padding(
         padding: const EdgeInsets.symmetric(vertical: 2),
-        child: Row(children: [Icon(on ? Icons.check_circle : Icons.cancel_outlined, size: 18, color: on ? kPrimary : kOutline), const SizedBox(width: 8), Text(t, style: TextStyle(color: on ? kText : kOutline))]),
+        child: Row(children: [
+          Icon(on ? Icons.check_circle : Icons.cancel_outlined, size: 18, color: on ? kPrimary : kOutline),
+          const SizedBox(width: 8),
+          Flexible(child: Text(t, style: TextStyle(color: on ? kText : kOutline))),
+        ]),
       );
 }
 
 // ── Profile ─────────────────────────────────────────────────────────────────
+// Web parity: personal info, member since, current plan, edit personal/shop, change password, help.
 class ProfileTab extends StatefulWidget {
   const ProfileTab({super.key});
   @override
@@ -419,8 +562,8 @@ class ProfileTab extends StatefulWidget {
 }
 
 class _ProfileTabState extends State<ProfileTab> {
+  Map? user, shop, sub;
   String name = '', email = '';
-  Map? shop;
   Printer? printer;
   String paper = '58mm';
 
@@ -436,7 +579,13 @@ class _ProfileTabState extends State<ProfileTab> {
     printer = await PrinterPrefs.printer();
     paper = await PrinterPrefs.paper();
     if (mounted) setState(() {});
+    try {
+      user = (await Api.get('/user/'))?['user'] as Map?;
+    } catch (_) {}
     shop = await loadShop();
+    try {
+      sub = (await Api.get('/subscription/my'))?['subscription'] as Map?;
+    } catch (_) {}
     if (mounted) setState(() {});
   }
 
@@ -471,72 +620,211 @@ class _ProfileTabState extends State<ProfileTab> {
     if (mounted) Navigator.pushNamedAndRemoveUntil(context, '/login', (_) => false);
   }
 
+  /// Bottom-sheet form; [submit] throws a message to show an error, returns normally to close.
+  void sheet(String title, List<Widget> fields, String button, Future<void> Function() submit) {
+    if (!online.value) return toast(context, 'Internet required', error: true);
+    bool busy = false;
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: kBg,
+      builder: (_) => StatefulBuilder(
+        builder: (ctx, set) => Padding(
+          padding: EdgeInsets.fromLTRB(16, 16, 16, MediaQuery.of(ctx).viewInsets.bottom + 16),
+          child: SingleChildScrollView(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              Text(title, style: headline()),
+              const SizedBox(height: 12),
+              ...fields,
+              Busy(button, loading: busy, onPressed: () async {
+                set(() => busy = true);
+                try {
+                  await submit();
+                  if (ctx.mounted) Navigator.pop(ctx);
+                } catch (e) {
+                  if (ctx.mounted) toast(ctx, e.toString(), error: true);
+                  set(() => busy = false);
+                }
+              }),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void editPersonal() {
+    final n = TextEditingController(text: user?['name'] ?? name);
+    final ph = TextEditingController(text: user?['phone'] ?? ''), bio = TextEditingController(text: user?['bio'] ?? '');
+    sheet('Personal Info', [Field('Full Name', n), Field('Phone', ph, keyboard: TextInputType.phone, hint: '01XXXXXXXXX'), Field('Bio', bio, maxLines: 3)], 'Save', () async {
+      if (n.text.trim().isEmpty) throw 'Name is required';
+      if (ph.text.trim().isNotEmpty && !RegExp(r'^01\d{9}$').hasMatch(ph.text.trim())) throw 'Phone must be 11 digits starting with 01';
+      final r = await Api.put('/user/update-profile', {'name': n.text.trim(), 'phone': ph.text.trim(), 'bio': bio.text.trim()});
+      await Session.setName(n.text.trim());
+      user = r?['user'] as Map? ?? user;
+      name = n.text.trim();
+      if (mounted) {
+        setState(() {});
+        toast(context, 'Profile updated successfully!');
+      }
+    });
+  }
+
+  void editShop() {
+    if (shop == null) return toast(context, 'No shop yet', error: true);
+    final a = shop!['address'] as Map? ?? {}, s = shop!['socialLinks'] as Map? ?? {};
+    final n = TextEditingController(text: shop!['name']), ph = TextEditingController(text: shop!['contactNumber'] ?? '');
+    final ad = TextEditingController(text: a['address_line1'] ?? ''), city = TextEditingController(text: a['city'] ?? '');
+    final fb = TextEditingController(text: s['facebook'] ?? ''), ig = TextEditingController(text: s['instagram'] ?? '');
+    sheet('Shop Info', [
+      Field('Shop Name', n),
+      Field('Shop Phone', ph, keyboard: TextInputType.phone),
+      Field('Address', ad),
+      Field('City', city),
+      Field('Facebook URL', fb, keyboard: TextInputType.url),
+      Field('Instagram', ig, keyboard: TextInputType.url),
+    ], 'Save', () async {
+      if (n.text.trim().isEmpty) throw 'Shop name is required';
+      final r = await Api.put('/shop/${shop!['_id']}', {
+        'name': n.text.trim(),
+        'contactNumber': ph.text.trim(),
+        'address': {'address_line1': ad.text.trim(), 'city': city.text.trim()},
+        'socialLinks': {'facebook': fb.text.trim(), 'instagram': ig.text.trim()},
+      });
+      shop = r?['shop'] as Map? ?? shop;
+      if (mounted) {
+        setState(() {});
+        toast(context, 'Shop updated successfully!');
+      }
+    });
+  }
+
+  void changePassword() {
+    final o = TextEditingController(), n = TextEditingController(), c = TextEditingController();
+    sheet('Change Password', [
+      Field('Current Password', o, password: true),
+      Field('New Password', n, password: true, hint: 'Min. 8 characters'),
+      Field('Confirm Password', c, password: true),
+    ], 'Update Password', () async {
+      if (o.text.isEmpty || n.text.length < 8) throw 'Enter your current password and a new one of at least 8 characters';
+      if (n.text != c.text) throw "Passwords don't match";
+      await Api.put('/user/update-password', {'oldPassword': o.text, 'newPassword': n.text, 'confirmPassword': c.text});
+      if (mounted) toast(context, 'Password changed successfully!');
+    });
+  }
+
+  void help() => showModalBottomSheet(
+        context: context,
+        builder: (_) => SafeArea(
+          child: ListView(shrinkWrap: true, padding: const EdgeInsets.all(16), children: [
+            Text('Help & Support', style: headline()),
+            const SizedBox(height: 8),
+            for (final (icon, t, d) in [
+              (Icons.quiz_outlined, 'FAQ', 'Find answers to commonly asked questions about plans, invoices, and features.'),
+              (Icons.mail_outline, 'Email Support', 'Reach us at kanto065@gmail.com for any issues or feedback.'),
+              (Icons.chat_outlined, 'Live Chat', 'Chat with our support team. Available Sun–Thu, 10am–6pm BST.'),
+              (Icons.bug_report_outlined, 'Report a Bug', "Found something broken? Let us know and we'll fix it ASAP."),
+            ])
+              ListTile(contentPadding: EdgeInsets.zero, leading: Icon(icon, color: kPrimary), title: Text(t, style: const TextStyle(fontWeight: FontWeight.w600)), subtitle: Text(d)),
+          ]),
+        ),
+      );
+
   @override
   Widget build(BuildContext context) {
     final a = shop?['address'] as Map?;
-    return ListView(padding: const EdgeInsets.all(16), children: [
-      AppCard(
-        child: Column(children: [
-          CircleAvatar(radius: 32, backgroundColor: kPrimary, child: Text(name.isEmpty ? 'U' : name[0].toUpperCase(), style: headline(24, Colors.white))),
-          const SizedBox(height: 8),
-          Text(name.isEmpty ? 'User Name' : name, style: headline(18)),
-          Text(email, style: const TextStyle(color: kOutline)),
+    final created = DateTime.tryParse('${user?['createdAt'] ?? ''}');
+    final plan = sub?['status'] == 'active' ? (sub!['planId']?['name'] ?? 'Active') : 'Free';
+    final social = shop?['socialLinks'] as Map? ?? {};
+    return RefreshIndicator(
+      color: kPrimary,
+      onRefresh: load,
+      child: ListView(physics: const AlwaysScrollableScrollPhysics(), padding: const EdgeInsets.all(16), children: [
+        AppCard(
+          child: Column(children: [
+            CircleAvatar(radius: 32, backgroundColor: kPrimary, child: Text(name.isEmpty ? 'U' : name[0].toUpperCase(), style: headline(24, Colors.white))),
+            const SizedBox(height: 8),
+            Text(name.isEmpty ? 'User Name' : name, style: headline(18)),
+            Text(email, style: const TextStyle(color: kOutline)),
+            if ('${user?['bio'] ?? ''}'.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 6), child: Text('${user!['bio']}', textAlign: TextAlign.center)),
+            const Divider(height: 24),
+            _info('Phone', '${user?['phone'] ?? ''}'.isEmpty ? 'Not set' : '${user!['phone']}'),
+            _info('Member since', created == null ? '—' : DateFormat('dd MMM yyyy').format(created.toLocal())),
+            _info('Current plan', '$plan'),
+          ]),
+        ),
+        AppCard(
+          padding: EdgeInsets.zero,
+          child: Column(children: [
+            ListTile(leading: const Icon(Icons.edit_outlined, color: kPrimary), title: const Text('Edit personal info'), trailing: const Icon(Icons.chevron_right), onTap: editPersonal),
+            ListTile(leading: const Icon(Icons.lock_reset, color: kPrimary), title: const Text('Change password'), trailing: const Icon(Icons.chevron_right), onTap: changePassword),
+            ListTile(leading: const Icon(Icons.help_outline, color: kPrimary), title: const Text('Help & support'), trailing: const Icon(Icons.chevron_right), onTap: help),
+          ]),
+        ),
+        Row(children: [
+          Expanded(child: Text('Shop Information', style: headline(16))),
+          if (shop != null) TextButton.icon(onPressed: editShop, icon: const Icon(Icons.edit, size: 16), label: const Text('Edit shop')),
         ]),
-      ),
-      Text('Connected POS Machine', style: headline(16)),
-      const SizedBox(height: 8),
-      AppCard(
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          if (printer == null) ...[
-            const Text('No POS Printer Connected', style: TextStyle(fontWeight: FontWeight.w600)),
-            const Text('Pair your Bluetooth thermal printer in Android settings, then connect it here.', style: TextStyle(color: kOutline, fontSize: 12)),
-            const SizedBox(height: 10),
-            FilledButton(onPressed: pickPrinter, child: const Text('Connect')),
-          ] else ...[
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.print, color: kPrimary),
-              title: Text(printer!.name),
-              subtitle: Text(printer!.address),
-              trailing: IconButton(
-                icon: const Icon(Icons.link_off, color: kError),
-                onPressed: () async {
-                  await PrinterPrefs.clear();
-                  setState(() => printer = null);
-                },
+        AppCard(
+          child: shop == null
+              ? const Text('No shop yet', style: TextStyle(color: kOutline))
+              : Column(children: [
+                  _info('Shop Name', '${shop!['name'] ?? 'Not set'}'),
+                  _info('Phone Number', '${shop!['contactNumber'] ?? ''}'.isEmpty ? 'Not set' : '${shop!['contactNumber']}'),
+                  _info('Location', a == null ? 'No address set' : [a['address_line1'], a['city']].where((e) => e != null && '$e'.isNotEmpty).join(', ')),
+                  if ('${social['facebook'] ?? ''}'.isNotEmpty) _info('Facebook', '${social['facebook']}'),
+                  if ('${social['instagram'] ?? ''}'.isNotEmpty) _info('Instagram', '${social['instagram']}'),
+                ]),
+        ),
+        Text('Connected POS Machine', style: headline(16)),
+        const SizedBox(height: 8),
+        AppCard(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            if (printer == null) ...[
+              const Text('No POS Printer Connected', style: TextStyle(fontWeight: FontWeight.w600)),
+              const Text('Pair your Bluetooth thermal printer in Android settings, then connect it here.', style: TextStyle(color: kOutline, fontSize: 12)),
+              const SizedBox(height: 10),
+              FilledButton(onPressed: pickPrinter, child: const Text('Connect')),
+            ] else ...[
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.print, color: kPrimary),
+                title: Text(printer!.name),
+                subtitle: Text(printer!.address),
+                trailing: IconButton(
+                  icon: const Icon(Icons.link_off, color: kError),
+                  onPressed: () async {
+                    await PrinterPrefs.clear();
+                    setState(() => printer = null);
+                  },
+                ),
               ),
+              TextButton(onPressed: pickPrinter, child: const Text('Change printer')),
+            ],
+            const Divider(),
+            const Text('Paper Roll Size', style: TextStyle(fontWeight: FontWeight.w600)),
+            const SizedBox(height: 6),
+            SegmentedButton<String>(
+              segments: const [ButtonSegment(value: '58mm', label: Text('58mm')), ButtonSegment(value: '80mm', label: Text('80mm'))],
+              selected: {paper},
+              onSelectionChanged: (s) async {
+                await PrinterPrefs.setPaper(s.first);
+                setState(() => paper = s.first);
+              },
             ),
-            TextButton(onPressed: pickPrinter, child: const Text('Change printer')),
-          ],
-          const Divider(),
-          const Text('Paper Roll Size', style: TextStyle(fontWeight: FontWeight.w600)),
-          const SizedBox(height: 6),
-          SegmentedButton<String>(
-            segments: const [ButtonSegment(value: '58mm', label: Text('58mm')), ButtonSegment(value: '80mm', label: Text('80mm'))],
-            selected: {paper},
-            onSelectionChanged: (s) async {
-              await PrinterPrefs.setPaper(s.first);
-              setState(() => paper = s.first);
-            },
-          ),
-        ]),
-      ),
-      Text('Shop Information', style: headline(16)),
-      const SizedBox(height: 8),
-      AppCard(
-        child: Column(children: [
-          _info('Shop Name', shop?['name'] ?? 'Not set'),
-          _info('Phone Number', shop?['contactNumber'] ?? 'Not set'),
-          _info('Location', a == null ? 'Not set' : [a['address_line1'], a['city']].where((e) => e != null && '$e'.isNotEmpty).join(', ')),
-        ]),
-      ),
-      OutlinedButton.icon(onPressed: logout, icon: const Icon(Icons.logout), label: const Text('Sign Out')),
-    ]);
+          ]),
+        ),
+        OutlinedButton.icon(onPressed: logout, icon: const Icon(Icons.logout), label: const Text('Sign Out')),
+      ]),
+    );
   }
 
   Widget _info(String l, String v) => Padding(
         padding: const EdgeInsets.symmetric(vertical: 6),
-        child: Row(children: [Expanded(child: Text(l, style: const TextStyle(color: kOutline))), Flexible(child: Text(v, textAlign: TextAlign.right, style: const TextStyle(fontWeight: FontWeight.w600)))]),
+        child: Row(children: [
+          Expanded(child: Text(l, style: const TextStyle(color: kOutline))),
+          Flexible(child: Text(v, textAlign: TextAlign.right, style: const TextStyle(fontWeight: FontWeight.w600))),
+        ]),
       );
 }
 

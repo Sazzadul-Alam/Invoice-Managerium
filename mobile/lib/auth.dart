@@ -85,7 +85,7 @@ class RegisterPage extends StatefulWidget {
 }
 
 class _RegisterPageState extends State<RegisterPage> {
-  final name = TextEditingController(), email = TextEditingController(), pass = TextEditingController(), phone = TextEditingController();
+  final name = TextEditingController(), email = TextEditingController(), pass = TextEditingController(), pass2 = TextEditingController(), phone = TextEditingController();
   Map<String, String?> err = {};
   bool loading = false;
 
@@ -95,6 +95,7 @@ class _RegisterPageState extends State<RegisterPage> {
           'name': n.isEmpty ? 'Name is required' : (n.length > 30 ? 'Name must be ≤ 30 characters' : null),
           'email': email.text.trim().isEmpty ? 'Email is required' : (!_emailRe.hasMatch(email.text) ? 'Enter a valid email' : null),
           'pass': pass.text.isEmpty ? 'Password is required' : (pass.text.length < 8 ? 'Password must be at least 8 characters' : null),
+          'pass2': pass2.text != pass.text ? 'Passwords do not match' : null,
           'phone': ph.isEmpty ? 'Phone is required' : (!RegExp(r'^01\d{9}$').hasMatch(ph) ? 'Phone must be 11 digits starting with 01' : null),
         });
     if (err.values.any((e) => e != null)) return;
@@ -121,6 +122,7 @@ class _RegisterPageState extends State<RegisterPage> {
             Field('Full Name', name, hint: 'Your name (max 30 chars)', error: err['name']),
             Field('Email', email, keyboard: TextInputType.emailAddress, error: err['email']),
             Field('Password', pass, password: true, hint: 'Min 8 characters', error: err['pass']),
+            Field('Confirm Password', pass2, password: true, hint: 'Repeat your password', error: err['pass2']),
             Field('Phone', phone, keyboard: TextInputType.phone, hint: '01XXXXXXXXX (11 digits)', error: err['phone']),
             Busy('Create Account', loading: loading, onPressed: submit),
           ]),

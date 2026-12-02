@@ -1,4 +1,5 @@
 // Invoices tab: create invoice + history (search, filter, paging, preview, print/PDF, batch).
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'core.dart';
@@ -23,7 +24,8 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
   DateTime date = DateTime.now();
   List<Map> cart = [];
   String discountType = 'flat';
-  bool deliveryPaid = false, saving = false;
+  bool deliveryPaid = false, saving = false, showErrors = false;
+  Map? editing; // invoice being edited (null = creating)
 
   // history
   static const pageSize = 20;
@@ -31,6 +33,8 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
   bool loadingHistory = false, loadingMore = false, hasMore = false;
   int page = 1;
   String statusFilter = 'all', query = '';
+  DateTimeRange? range;
+  Timer? _debounce;
   Map stats = {};
   final selected = <String>{};
   bool get selecting => selected.isNotEmpty;
@@ -74,29 +78,32 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
     if (!online.value) return toast(context, 'Internet required to create invoice', error: true);
     if (shop == null) return toast(context, 'No active shop found. Please complete shop setup.', error: true);
     if (cart.isEmpty) return toast(context, 'Please add at least one item to the invoice', error: true);
-    String? opt(TextEditingController c) => c.text.trim().isEmpty ? null : c.text.trim();
+    final pe = phoneError(cPhone.text);
+    if (cName.text.trim().isEmpty || cAddr.text.trim().isEmpty || pe != null) {
+      setState(() => showErrors = true);
+      return toast(context, cName.text.trim().isEmpty || cAddr.text.trim().isEmpty ? 'Customer name, phone and address are required' : pe!, error: true);
+    }
     final now = DateTime.now();
     final d = DateTime(date.year, date.month, date.day, now.hour, now.minute, now.second);
     setState(() => saving = true);
     try {
-      final r = await Api.post('/invoice/shop/${shop!['_id']}', {
-        'customerName': opt(cName), 'customerPhone': opt(cPhone), 'customerEmail': opt(cEmail), 'customerAddress': opt(cAddr),
+      final body = {
+        'customerName': cName.text.trim(), 'customerPhone': cPhone.text.trim(), 'customerEmail': cEmail.text.trim(), 'customerAddress': cAddr.text.trim(),
         'items': [
           for (final c in cart)
             {'name': (c['variety'] as String).trim().isEmpty ? c['name'] : '${c['name']} (${(c['variety'] as String).trim()})', 'quantity': c['qty'], 'unitPrice': c['price']}
         ],
         'discountType': discountType, 'discount': dv, 'deliveryCharge': deliveryNum, 'isDeliveryPaid': deliveryPaid, 'advanceAmount': advanceNum,
-        'notes': opt(notes), 'status': print ? 'printed' : 'issued', 'date': d.toUtc().toIso8601String(),
-      });
+        'notes': notes.text.trim(), 'date': d.toUtc().toIso8601String(),
+        if (print) 'status': 'printed' else if (editing == null) 'status': 'issued',
+      };
+      final r = editing == null
+          ? await Api.post('/invoice/shop/${shop!['_id']}', body)
+          : await Api.put('/invoice/shop/${shop!['_id']}/${editing!['_id']}', body);
       final created = Map.from(r['invoice']);
       if (!mounted) return;
-      toast(context, 'Invoice #${created['invoiceNumber']} created!');
-      setState(() {
-        for (final c in [cName, cPhone, cEmail, cAddr, discount, delivery, advance, notes]) { c.clear(); }
-        cart = [];
-        deliveryPaid = false;
-        date = DateTime.now();
-      });
+      toast(context, editing == null ? 'Invoice #${created['invoiceNumber']} created!' : 'Invoice #${created['invoiceNumber']} updated!');
+      resetForm();
       tabs.animateTo(1);
       loadHistory();
       if (print) printDialog([created]);
@@ -107,6 +114,57 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
     }
   }
 
+  /// Web rule: one or more numbers separated by commas/spaces, each exactly 11 digits.
+  String? phoneError(String v) {
+    final phones = v.split(RegExp(r'[,\s]+')).where((p) => p.isNotEmpty).toList();
+    if (phones.isEmpty) return 'Customer phone is required';
+    if (phones.any((p) => !RegExp(r'^\d{11}$').hasMatch(p))) return 'Each phone number must be exactly 11 digits (separate with commas)';
+    return null;
+  }
+
+  void resetForm() => setState(() {
+        for (final c in [cName, cPhone, cEmail, cAddr, discount, delivery, advance, notes]) { c.clear(); }
+        cart = [];
+        deliveryPaid = false;
+        discountType = 'flat';
+        date = DateTime.now();
+        editing = null;
+        showErrors = false;
+      });
+
+  String _num(dynamic v) => v == null || v == 0 ? '' : (v is num && v == v.roundToDouble() ? '${v.toInt()}' : '$v');
+
+  /// Loads an existing invoice into the form (web: edit from history).
+  void startEdit(Map inv) {
+    setState(() {
+      editing = inv;
+      showErrors = false;
+      cName.text = inv['customerName'] ?? '';
+      cPhone.text = inv['customerPhone'] ?? '';
+      cEmail.text = inv['customerEmail'] ?? '';
+      cAddr.text = inv['customerAddress'] ?? '';
+      date = DateTime.tryParse('${inv['invoiceDate'] ?? inv['createdAt']}')?.toLocal() ?? DateTime.now();
+      discountType = inv['discountType'] ?? 'flat';
+      discount.text = _num(inv['discount']);
+      delivery.text = _num(inv['deliveryCharge']);
+      advance.text = _num(inv['advanceAmount']);
+      deliveryPaid = inv['isDeliveryPaid'] == true;
+      notes.text = inv['notes'] ?? '';
+      final itemRe = RegExp(r'^(.*) \(([^)]*)\)$');
+      cart = [
+        for (final it in (inv['items'] as List? ?? []))
+          {
+            'id': UniqueKey().toString(),
+            'name': itemRe.firstMatch('${it['name']}')?.group(1) ?? '${it['name']}',
+            'price': it['unitPrice'] ?? 0,
+            'qty': (it['quantity'] as num?)?.toInt() ?? 1,
+            'variety': itemRe.firstMatch('${it['name']}')?.group(2) ?? '',
+          },
+      ];
+    });
+    tabs.animateTo(0);
+  }
+
   // ── history ───────────────────────────────────────────────────────────────
   Future<void> loadHistory({bool more = false}) async {
     if (shop == null) return;
@@ -114,7 +172,10 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
     setState(() => more ? loadingMore = true : loadingHistory = true);
     try {
       final status = statusFilter == 'all' ? '' : '&status=${Uri.encodeComponent(statusFilter)}';
-      final r = await Api.get('/invoice/shop/${shop!['_id']}?page=$target&limit=$pageSize$status');
+      final f = DateFormat('yyyy-MM-dd');
+      final q = query.trim().isEmpty ? '' : '&search=${Uri.encodeComponent(query.trim())}';
+      final dr = range == null ? '' : '&dateFrom=${f.format(range!.start)}&dateTo=${f.format(range!.end)}';
+      final r = await Api.get('/invoice/shop/${shop!['_id']}?page=$target&limit=$pageSize$status$q$dr');
       final list = ((r['invoices'] as List?) ?? []).cast<Map>();
       final total = r['total'] is num ? (r['total'] as num).toInt() : list.length;
       page = target;
@@ -227,11 +288,25 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
   Widget createView() {
     final q = search.text.trim().toLowerCase();
     final matches = q.isEmpty ? <Map>[] : products.where((p) => '${p['name']}'.toLowerCase().contains(q)).take(8).toList();
+    String? req(TextEditingController c, String label) => showErrors && c.text.trim().isEmpty ? '$label is required' : null;
+    void recheck(String _) { if (showErrors) setState(() {}); }
     return ListView(padding: const EdgeInsets.all(16), children: [
+      if (editing != null)
+        AppCard(
+          padding: const EdgeInsets.fromLTRB(14, 6, 6, 6),
+          child: Row(children: [
+            const Icon(Icons.edit_note, color: kPrimary),
+            const SizedBox(width: 8),
+            Expanded(child: Text('Editing #${editing!['invoiceNumber']}', style: const TextStyle(fontWeight: FontWeight.w700))),
+            TextButton(onPressed: resetForm, child: const Text('Cancel')),
+          ]),
+        ),
       AppCard(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Text('Customer', style: headline(16)), const SizedBox(height: 10),
-        Field('Name', cName), Field('Phone', cPhone, keyboard: TextInputType.phone),
-        Field('Email', cEmail, keyboard: TextInputType.emailAddress), Field('Address', cAddr),
+        Field('Name *', cName, hint: 'e.g. John Doe', error: req(cName, 'Customer name'), onChanged: recheck),
+        Field('Phone *', cPhone, keyboard: TextInputType.phone, hint: '01XXXXXXXXX or 01XXX…, 01XXX…', error: showErrors ? phoneError(cPhone.text) : null, onChanged: recheck),
+        Field('Email (optional)', cEmail, keyboard: TextInputType.emailAddress),
+        Field('Address *', cAddr, hint: 'e.g. 123 Street, Dhaka', error: req(cAddr, 'Customer address'), onChanged: recheck),
         OutlinedButton.icon(
           icon: const Icon(Icons.calendar_today, size: 16),
           label: Text('Date: ${DateFormat('dd MMM yyyy').format(date)}'),
@@ -260,7 +335,7 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
                 IconButton(icon: const Icon(Icons.remove_circle_outline), onPressed: () => setState(() { c['qty'] = (c['qty'] as int) - 1; if (c['qty'] == 0) cart.remove(c); })),
                 Text('${c['qty']}', style: const TextStyle(fontWeight: FontWeight.w700)),
                 IconButton(icon: const Icon(Icons.add_circle_outline), onPressed: () => setState(() => c['qty'] = (c['qty'] as int) + 1)),
-                Expanded(child: TextField(decoration: const InputDecoration(hintText: 'Size / color', isDense: true), onChanged: (v) => c['variety'] = v)),
+                Expanded(child: TextFormField(key: ValueKey(c['id']), initialValue: c['variety'], decoration: const InputDecoration(hintText: 'Size / color', isDense: true), onChanged: (v) => c['variety'] = v)),
               ]),
             ]),
           ),
@@ -286,9 +361,9 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
         if (advanceNum > 0) _row('Advance', '-${taka(advanceNum)}'),
         _row('Grand Total', taka(grandTotal), bold: true),
       ])),
-      Busy('Save Invoice', loading: saving, onPressed: save),
+      Busy(editing == null ? 'Save Invoice' : 'Update Invoice', loading: saving, onPressed: save),
       const SizedBox(height: 8),
-      OutlinedButton.icon(onPressed: saving ? null : () => save(print: true), icon: const Icon(Icons.print), label: const Text('Save & Print')),
+      OutlinedButton.icon(onPressed: saving ? null : () => save(print: true), icon: const Icon(Icons.print), label: Text(editing == null ? 'Save & Print' : 'Update & Print')),
       const SizedBox(height: 24),
     ]);
   }
@@ -299,8 +374,9 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
       );
 
   Widget historyView() {
-    final qs = query.toLowerCase();
-    final list = invoices.where((i) => qs.isEmpty || '${i['invoiceNumber']}'.toLowerCase().contains(qs) || '${i['customerName'] ?? ''}'.toLowerCase().contains(qs) || '${i['customerPhone'] ?? ''}'.contains(qs)).toList();
+    final list = invoices; // search + date range are applied by the server
+    final df = DateFormat('dd MMM');
+    final all = invoices.isNotEmpty && selected.length == invoices.length;
     return Column(children: [
       if (selecting)
         Container(
@@ -308,6 +384,10 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
           child: Row(children: [
             IconButton(icon: const Icon(Icons.close), onPressed: () => setState(selected.clear)),
             Expanded(child: Text('${selected.length} selected')),
+            TextButton(
+              onPressed: () => setState(() => all ? selected.clear() : selected.addAll(invoices.map((i) => '${i['_id']}'))),
+              child: Text(all ? 'Unselect all' : 'Select all'),
+            ),
             TextButton.icon(onPressed: () => printDialog(invoices.where((i) => selected.contains(i['_id'])).toList()), icon: const Icon(Icons.print), label: const Text('Print')),
           ]),
         ),
@@ -320,7 +400,39 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
               for (final s in [('Total', stats['total']), ('Paid', stats['paid']), ('Issued', stats['issued']), ('Revenue', stats['revenue'])])
                 Expanded(child: AppCard(padding: const EdgeInsets.all(8), child: Column(children: [Text('${s.$2 ?? 0}', style: headline(16, kPrimary)), Text(s.$1, style: const TextStyle(fontSize: 11, color: kOutline))]))),
             ]),
-            TextField(decoration: const InputDecoration(hintText: 'Search invoice #, name, phone', prefixIcon: Icon(Icons.search)), onChanged: (v) => setState(() => query = v)),
+            TextField(
+              decoration: const InputDecoration(hintText: 'Search by name, phone, invoice number...', prefixIcon: Icon(Icons.search)),
+              onChanged: (v) {
+                query = v;
+                _debounce?.cancel();
+                _debounce = Timer(const Duration(milliseconds: 400), loadHistory);
+              },
+            ),
+            const SizedBox(height: 8),
+            Row(children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  icon: const Icon(Icons.calendar_today, size: 16),
+                  label: Text(range == null ? 'Any date' : '${df.format(range!.start)} – ${df.format(range!.end)}'),
+                  onPressed: () async {
+                    final r = await showDateRangePicker(context: context, firstDate: DateTime(2020), lastDate: DateTime.now().add(const Duration(days: 365)), initialDateRange: range);
+                    if (r != null) {
+                      range = r;
+                      loadHistory();
+                    }
+                  },
+                ),
+              ),
+              if (range != null)
+                IconButton(
+                  tooltip: 'Clear date range',
+                  icon: const Icon(Icons.close),
+                  onPressed: () {
+                    range = null;
+                    loadHistory();
+                  },
+                ),
+            ]),
             SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               child: Row(children: [
@@ -367,9 +479,11 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
               if (v == 'paid') patchStatus(inv, 'paid');
               if (v == 'delete') deleteInvoice(inv);
               if (v == 'view') preview(inv);
+              if (v == 'edit') startEdit(inv);
             },
             itemBuilder: (_) => [
               const PopupMenuItem(value: 'view', child: Text('Preview')),
+              const PopupMenuItem(value: 'edit', child: Text('Edit')),
               const PopupMenuItem(value: 'print', child: Text('Print / PDF')),
               if (st != 'paid') const PopupMenuItem(value: 'paid', child: Text('Mark as Paid')),
               const PopupMenuItem(value: 'delete', child: Text('Delete', style: TextStyle(color: kError))),

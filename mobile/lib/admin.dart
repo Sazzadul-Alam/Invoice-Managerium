@@ -211,9 +211,9 @@ class SubsTab extends StatefulWidget {
 }
 
 class _SubsTabState extends State<SubsTab> {
-  bool plansMode = false;
+  String mode = 'subs'; // subs | plans | cycles
   String filter = 'all';
-  List subs = [], plans = [];
+  List subs = [], plans = [], cycles = [];
   bool loading = true;
 
   @override
@@ -225,8 +225,10 @@ class _SubsTabState extends State<SubsTab> {
   Future<void> load() async {
     setState(() => loading = true);
     try {
-      if (plansMode) {
+      if (mode == 'plans') {
         plans = (await Api.get('/subscription/admin/plans'))?['plans'] ?? [];
+      } else if (mode == 'cycles') {
+        cycles = (await Api.get('/billing-cycle/all'))?['billingCycles'] ?? [];
       } else {
         subs = (await Api.get('/subscription/admin/subscriptions'))?['subscriptions'] ?? [];
       }
@@ -258,10 +260,56 @@ class _SubsTabState extends State<SubsTab> {
     }
   }
 
+  Future<void> toggleCycle(Map c) async {
+    if (!online.value) return toast(context, 'Internet required', error: true);
+    try {
+      await Api.put('/billing-cycle/active-inactive/${c['_id']}', {'isActive': !(c['isActive'] ?? true)});
+      setState(() => c['isActive'] = !(c['isActive'] ?? true));
+    } catch (e) {
+      if (mounted) toast(context, e.toString(), error: true);
+    }
+  }
+
+  void createCycle() {
+    if (!online.value) return toast(context, 'Internet required', error: true);
+    final n = TextEditingController(), m = TextEditingController(text: '1'), d = TextEditingController(text: '0');
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: kBg,
+      builder: (ctx) => Padding(
+        padding: EdgeInsets.fromLTRB(16, 16, 16, MediaQuery.of(ctx).viewInsets.bottom + 16),
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Text('Create New Cycle', style: headline()),
+          const SizedBox(height: 12),
+          Field('Cycle Name (e.g. Monthly, Yearly)', n),
+          Row(children: [
+            Expanded(child: Field('Duration (Months)', m, keyboard: TextInputType.number)), const SizedBox(width: 8),
+            Expanded(child: Field('Discount Amount (৳)', d, keyboard: TextInputType.number)),
+          ]),
+          Busy('Create Cycle', loading: false, onPressed: () async {
+            final months = int.tryParse(m.text.trim()) ?? 0;
+            if (n.text.trim().isEmpty) return toast(ctx, 'Cycle name is required', error: true);
+            if (months < 1) return toast(ctx, 'Duration must be at least 1 month', error: true);
+            try {
+              await Api.post('/billing-cycle/create', {'name': n.text.trim(), 'durationInMonths': months, 'discountAmount': double.tryParse(d.text.trim()) ?? 0});
+              if (!ctx.mounted) return;
+              Navigator.pop(ctx);
+              toast(context, 'Billing cycle created!');
+              load();
+            } catch (e) {
+              if (ctx.mounted) toast(ctx, e.toString(), error: true);
+            }
+          }),
+        ]),
+      ),
+    );
+  }
+
   void createPlan() {
     if (!online.value) return toast(context, 'Internet required', error: true);
     final n = TextEditingController(), pr = TextEditingController(), de = TextEditingController();
-    final sh = TextEditingController(text: '1'), pd = TextEditingController(text: '20'), iv = TextEditingController(text: '50');
+    final sh = TextEditingController(text: '1'), md = TextEditingController(text: '0'), pd = TextEditingController(text: '20'), iv = TextEditingController(text: '50');
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -276,8 +324,11 @@ class _SubsTabState extends State<SubsTab> {
             Field('Price (BDT ৳)', pr, keyboard: TextInputType.number),
             Row(children: [
               Expanded(child: Field('Max Shops', sh, keyboard: TextInputType.number)), const SizedBox(width: 8),
-              Expanded(child: Field('Max Products', pd, keyboard: TextInputType.number)), const SizedBox(width: 8),
-              Expanded(child: Field('Invoices/mo', iv, keyboard: TextInputType.number)),
+              Expanded(child: Field('Max Moderators', md, keyboard: TextInputType.number)),
+            ]),
+            Row(children: [
+              Expanded(child: Field('Max Products/Shop', pd, keyboard: TextInputType.number)), const SizedBox(width: 8),
+              Expanded(child: Field('Max Invoices/Month', iv, keyboard: TextInputType.number)),
             ]),
             Field('Description', de),
             Busy('Create Plan', loading: false, onPressed: () async {
@@ -287,7 +338,7 @@ class _SubsTabState extends State<SubsTab> {
                 await Api.post('/subscription/admin/plans', {
                   'name': n.text.trim(), 'price': double.parse(pr.text.trim()),
                   if (de.text.trim().isNotEmpty) 'description': de.text.trim(),
-                  'maxShops': int.tryParse(sh.text) ?? 1, 'maxProductsPerShop': int.tryParse(pd.text) ?? 20, 'maxInvoicesPerMonth': int.tryParse(iv.text) ?? 50,
+                  'maxShops': int.tryParse(sh.text) ?? 1, 'maxModeratorsPerShop': int.tryParse(md.text) ?? 0, 'maxProductsPerShop': int.tryParse(pd.text) ?? 20, 'maxInvoicesPerMonth': int.tryParse(iv.text) ?? 50,
                 });
                 if (!ctx.mounted) return;
                 Navigator.pop(ctx);
@@ -309,16 +360,32 @@ class _SubsTabState extends State<SubsTab> {
     return Column(children: [
       Padding(
         padding: const EdgeInsets.all(12),
-        child: SegmentedButton<bool>(
-          segments: const [ButtonSegment(value: false, label: Text('Subscriptions')), ButtonSegment(value: true, label: Text('Plans'))],
-          selected: {plansMode},
-          onSelectionChanged: (s) { plansMode = s.first; load(); },
+        child: SegmentedButton<String>(
+          segments: const [ButtonSegment(value: 'subs', label: Text('Subscriptions')), ButtonSegment(value: 'plans', label: Text('Plans')), ButtonSegment(value: 'cycles', label: Text('Cycles'))],
+          selected: {mode},
+          onSelectionChanged: (s) { mode = s.first; load(); },
         ),
       ),
       Expanded(
         child: loading
             ? const Center(child: CircularProgressIndicator(color: kPrimary))
-            : refreshList(onRefresh: load, children: plansMode
+            : refreshList(onRefresh: load, children: mode == 'cycles'
+                ? [
+                    FilledButton(onPressed: createCycle, child: const Text('+ Create New Cycle')),
+                    const SizedBox(height: 12),
+                    if (cycles.isEmpty) const Padding(padding: EdgeInsets.all(40), child: Center(child: Text('No billing cycles yet', style: TextStyle(color: kOutline)))),
+                    for (final c in cycles)
+                      AppCard(
+                        child: Row(children: [
+                          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                            Text(c['name'] ?? '', style: headline(16)),
+                            Text('${c['durationInMonths']} month(s)${(c['discountAmount'] ?? 0) > 0 ? ' · ৳${c['discountAmount']} off' : ''}', style: const TextStyle(color: kOutline, fontSize: 12)),
+                          ])),
+                          Switch(value: c['isActive'] ?? true, activeThumbColor: kPrimary, onChanged: (_) => toggleCycle(c)),
+                        ]),
+                      ),
+                  ]
+                : mode == 'plans'
                 ? [
                     FilledButton(onPressed: createPlan, child: const Text('+ Create New Plan')),
                     const SizedBox(height: 12),
@@ -327,7 +394,7 @@ class _SubsTabState extends State<SubsTab> {
                         child: Row(children: [
                           Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                             Text(p['name'] ?? '', style: headline(16)),
-                            Text('${taka(p['price'] ?? 0)} · ${p['maxProductsPerShop']} products · ${p['maxInvoicesPerMonth']} invoices/mo', style: const TextStyle(color: kOutline, fontSize: 12)),
+                            Text('${taka(p['price'] ?? 0)} · ${p['maxModeratorsPerShop'] ?? 0} mods · ${p['maxProductsPerShop']} products · ${p['maxInvoicesPerMonth']} invoices/mo', style: const TextStyle(color: kOutline, fontSize: 12)),
                           ])),
                           Switch(value: p['isActive'] ?? true, activeThumbColor: kPrimary, onChanged: (_) => togglePlan(p)),
                         ]),

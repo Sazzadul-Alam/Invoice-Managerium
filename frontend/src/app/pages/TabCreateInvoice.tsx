@@ -136,6 +136,10 @@ export function TabCreateInvoice({
       showToast("Add at least one product to the invoice.", "error");
       return;
     }
+    if (!customerName.trim() || !customerPhone.trim() || !customerAddress.trim()) {
+      showToast("Customer name, phone and address are required.", "error");
+      return;
+    }
     if (customerPhone) {
       const phones = customerPhone.split(/[,\s]+/).map(p => p.trim()).filter(Boolean);
       if (phones.some(p => p.length !== 11)) {
@@ -221,6 +225,10 @@ export function TabCreateInvoice({
     if (!shop) return;
     if (cart.length === 0) {
       showToast("Add at least one product to the invoice.", "error");
+      return;
+    }
+    if (!customerName.trim() || !customerPhone.trim() || !customerAddress.trim()) {
+      showToast("Customer name, phone and address are required.", "error");
       return;
     }
     if (customerPhone) {
@@ -347,11 +355,11 @@ export function TabCreateInvoice({
 
           <div className="grid grid-cols-2 gap-3 pt-1">
             <div className="col-span-2 sm:col-span-1">
-              <label className="block text-[10px] font-bold uppercase text-ds-outline mb-1">Customer Name</label>
+              <label className="block text-[10px] font-bold uppercase text-ds-outline mb-1">Customer Name <span className="text-red-600">*</span></label>
               <input type="text" value={customerName} onChange={e => setCustomerName(e.target.value)} placeholder="e.g. John Doe" className="w-full rounded-lg border px-3 py-2 text-sm bg-ds-surface-container-low border-ds-outline-variant focus:outline-none focus:border-ds-primary-container" />
             </div>
             <div className="col-span-2 sm:col-span-1">
-              <label className="block text-[10px] font-bold uppercase text-ds-outline mb-1">Customer Phone</label>
+              <label className="block text-[10px] font-bold uppercase text-ds-outline mb-1">Customer Phone <span className="text-red-600">*</span></label>
               <input
                 type="text"
                 inputMode="numeric"
@@ -375,7 +383,7 @@ export function TabCreateInvoice({
               <input type="email" value={customerEmail} onChange={e => setCustomerEmail(e.target.value)} placeholder="example@mail.com" className="w-full rounded-lg border px-3 py-2 text-sm bg-ds-surface-container-low border-ds-outline-variant focus:outline-none focus:border-ds-primary-container" />
             </div>
             <div className="col-span-2">
-              <label className="block text-[10px] font-bold uppercase text-ds-outline mb-1">Customer Address</label>
+              <label className="block text-[10px] font-bold uppercase text-ds-outline mb-1">Customer Address <span className="text-red-600">*</span></label>
               <textarea
                 value={customerAddress}
                 onChange={e => setCustomerAddress(e.target.value)}

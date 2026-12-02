@@ -29,6 +29,7 @@ invoiceRouter
   .get(authCheck, InvoiceController.getInvoice)
   .put(
     authCheck,
+    dtoValidate(InvoiceDTO.updateInvoiceSchema),
     InvoiceController.updateInvoice
   )
   .patch(

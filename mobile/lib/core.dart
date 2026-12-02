@@ -69,6 +69,7 @@ class Session {
     await _s.write(key: 'name', value: name);
   }
 
+  static Future<void> setName(String n) => _s.write(key: 'name', value: n);
   static Future<void> clear() => _s.deleteAll();
   static Future<String?> get token => _s.read(key: 'access');
   static Future<String?> get refresh => _s.read(key: 'refresh');

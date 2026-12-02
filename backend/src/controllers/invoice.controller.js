@@ -28,10 +28,12 @@ async function generateInvoiceNumber() {
   }
 }
 
-const totals = (items, discountType, discount, tax, deliveryCharge, advanceAmount) => {
+// Same formula as the web/app screens: a delivery charge already paid is not due again; never below 0.
+const totals = (items, discountType, discount, tax, deliveryCharge, advanceAmount, isDeliveryPaid) => {
   const subtotal = items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0);
   const discountAmount = discountType === "percentage" ? (subtotal * discount) / 100 : discount;
-  const grandTotal = subtotal - discountAmount + tax + Number(deliveryCharge || 0) - Number(advanceAmount || 0);
+  const delivery = isDeliveryPaid ? 0 : Number(deliveryCharge || 0);
+  const grandTotal = Math.max(0, subtotal - discountAmount + tax + delivery - Number(advanceAmount || 0));
   return { subtotal, discountAmount, grandTotal };
 };
 
@@ -66,7 +68,7 @@ exports.createInvoice = catchAsyncError(async (req, res, next) => {
     discountType = "flat", discount = 0, tax = 0, advanceAmount = 0, deliveryCharge = 0,
     isDeliveryPaid = false, notes = "", status = "issued", date,
   } = req.body;
-  const { subtotal, discountAmount, grandTotal } = totals(items, discountType, discount, tax, deliveryCharge, advanceAmount);
+  const { subtotal, discountAmount, grandTotal } = totals(items, discountType, discount, tax, deliveryCharge, advanceAmount, isDeliveryPaid);
 
   let customerId = null;
   if (customerPhone || customerName) {
@@ -135,7 +137,7 @@ exports.updateInvoice = catchAsyncError(async (req, res, next) => {
   const items = b.items ? itemRows(b.items) : inv.items;
   const { subtotal, discountAmount, grandTotal } = totals(
     items.map((i) => ({ unitPrice: i.unitPrice, quantity: i.quantity })),
-    pick("discountType"), pick("discount"), pick("tax") || 0, pick("deliveryCharge"), pick("advanceAmount")
+    pick("discountType"), pick("discount"), pick("tax") || 0, pick("deliveryCharge"), pick("advanceAmount"), pick("isDeliveryPaid")
   );
   const data = { subtotal, discountAmount, grandTotal };
   ["customerName", "customerPhone", "customerEmail", "customerAddress", "notes", "status", "discountType", "discount", "tax", "advanceAmount", "deliveryCharge", "isDeliveryPaid"].forEach((k) => b[k] !== undefined && (data[k] = b[k]));
