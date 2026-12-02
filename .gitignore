@@ -5,3 +5,16 @@ error.log
 .env.local
 .env.production
 /src/generated/prisma
+
+# monorepo
+/backend/.env
+/backend/node_modules
+/backend/src/uploads
+/backend/log
+/backend/*.zip
+/frontend/node_modules
+/frontend/dist
+/mobile/build
+/mobile/.dart_tool
+*.zip
+/backend/src/generated

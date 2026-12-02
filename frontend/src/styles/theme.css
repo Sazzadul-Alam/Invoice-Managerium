@@ -1,0 +1,236 @@
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  --font-size: 16px;
+  --background: #ffffff;
+  --foreground: #252525;
+  --card: #ffffff;
+  --card-foreground: #252525;
+  --popover: #ffffff;
+  --popover-foreground: #252525;
+  --primary: #030213;
+  --primary-foreground: #ffffff;
+  --secondary: #f2f2f2;
+  --secondary-foreground: #030213;
+  --muted: #ececf0;
+  --muted-foreground: #717182;
+  --accent: #e9ebef;
+  --accent-foreground: #030213;
+  --destructive: #d4183d;
+  --destructive-foreground: #ffffff;
+  --border: rgba(0, 0, 0, 0.1);
+  --input: transparent;
+  --input-background: #f3f3f5;
+  --switch-background: #cbced4;
+  --font-weight-medium: 500;
+  --font-weight-normal: 400;
+  --ring: #b3b3b3;
+  --chart-1: #e54b1a;
+  --chart-2: #00a29d;
+  --chart-3: #1d5670;
+  --chart-4: #eec700;
+  --chart-5: #f29900;
+  --radius: 0.625rem;
+  --sidebar: #fafafa;
+  --sidebar-foreground: #252525;
+  --sidebar-primary: #030213;
+  --sidebar-primary-foreground: #fafafa;
+  --sidebar-accent: #f5f5f5;
+  --sidebar-accent-foreground: #333333;
+  --sidebar-border: #ececec;
+  --sidebar-ring: #b3b3b3;
+
+  /* ── Deep Sea Professional Design System ── */
+  --ds-primary:                   #005C72;
+  --ds-primary-container:         #005C72;
+  --ds-on-primary:                #ffffff;
+  --ds-on-primary-container:      #8fd2ec;
+  --ds-secondary:                 #4a626b;
+  --ds-secondary-container:       #cde7f2;
+  --ds-on-secondary-container:    #506872;
+  --ds-surface:                   #f8fafb;
+  --ds-surface-bright:            #f8fafb;
+  --ds-surface-container-lowest:  #ffffff;
+  --ds-surface-container-low:     #f2f4f5;
+  --ds-surface-container:         #eceeef;
+  --ds-surface-container-high:    #e6e8e9;
+  --ds-surface-variant:           #e1e3e4;
+  --ds-background:                #f8fafb;
+  --ds-on-background:             #191c1d;
+  --ds-on-surface:                #191c1d;
+  --ds-on-surface-variant:        #3f484c;
+  --ds-outline:                   #70787d;
+  --ds-outline-variant:           #c0c8cc;
+  --ds-error:                     #ba1a1a;
+  --ds-error-container:           #ffdad6;
+  --ds-on-error-container:        #93000a;
+  --ds-tertiary:                  #5d3300;
+  --ds-on-tertiary-container:     #febb7d;
+}
+
+.dark {
+  --background: #252525;
+  --foreground: #fafafa;
+  --card: #252525;
+  --card-foreground: #fafafa;
+  --popover: #252525;
+  --popover-foreground: #fafafa;
+  --primary: #fafafa;
+  --primary-foreground: #333333;
+  --secondary: #444444;
+  --secondary-foreground: #fafafa;
+  --muted: #444444;
+  --muted-foreground: #b3b3b3;
+  --accent: #444444;
+  --accent-foreground: #fafafa;
+  --destructive: #8b0000;
+  --destructive-foreground: #ff4d4d;
+  --border: #444444;
+  --input: #444444;
+  --ring: #707070;
+  --font-weight-medium: 500;
+  --font-weight-normal: 400;
+  --chart-1: #0066cc;
+  --chart-2: #00cc99;
+  --chart-3: #f29900;
+  --chart-4: #cc33ff;
+  --chart-5: #cc0000;
+  --sidebar: #333333;
+  --sidebar-foreground: #fafafa;
+  --sidebar-primary: #0066cc;
+  --sidebar-primary-foreground: #fafafa;
+  --sidebar-accent: #444444;
+  --sidebar-accent-foreground: #fafafa;
+  --sidebar-border: #444444;
+  --sidebar-ring: #707070;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-input-background: var(--input-background);
+  --color-switch-background: var(--switch-background);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  /* ── Deep Sea Professional tokens exposed as Tailwind utilities ── */
+  --color-ds-primary:                  var(--ds-primary);
+  --color-ds-primary-container:        var(--ds-primary-container);
+  --color-ds-on-primary:               var(--ds-on-primary);
+  --color-ds-on-primary-container:     var(--ds-on-primary-container);
+  --color-ds-secondary:                var(--ds-secondary);
+  --color-ds-secondary-container:      var(--ds-secondary-container);
+  --color-ds-on-secondary-container:   var(--ds-on-secondary-container);
+  --color-ds-surface:                  var(--ds-surface);
+  --color-ds-surface-bright:           var(--ds-surface-bright);
+  --color-ds-surface-container-lowest: var(--ds-surface-container-lowest);
+  --color-ds-surface-container-low:    var(--ds-surface-container-low);
+  --color-ds-surface-container:        var(--ds-surface-container);
+  --color-ds-surface-container-high:   var(--ds-surface-container-high);
+  --color-ds-surface-variant:          var(--ds-surface-variant);
+  --color-ds-background:               var(--ds-background);
+  --color-ds-on-background:            var(--ds-on-background);
+  --color-ds-on-surface:               var(--ds-on-surface);
+  --color-ds-on-surface-variant:       var(--ds-on-surface-variant);
+  --color-ds-outline:                  var(--ds-outline);
+  --color-ds-outline-variant:          var(--ds-outline-variant);
+  --color-ds-error:                    var(--ds-error);
+  --color-ds-error-container:          var(--ds-error-container);
+  --color-ds-on-error-container:       var(--ds-on-error-container);
+  --color-ds-tertiary:                 var(--ds-tertiary);
+  --color-ds-on-tertiary-container:    var(--ds-on-tertiary-container);
+
+  /* ── Fonts ── */
+  --font-headline: 'Manrope', sans-serif;
+  --font-body:     'Inter', sans-serif;
+  --font-label:    'Inter', sans-serif;
+}
+
+@layer base {
+  body {
+    @apply bg-background text-foreground;
+  }
+
+  /**
+  * Default typography styles for HTML elements (h1-h4, p, label, button, input).
+  * These are in @layer base, so Tailwind utility classes (like text-sm, text-lg) automatically override them.
+  */
+
+  html {
+    font-size: var(--font-size);
+  }
+
+  h1 {
+    font-size: var(--text-2xl);
+    font-weight: var(--font-weight-medium);
+    line-height: 1.5;
+  }
+
+  h2 {
+    font-size: var(--text-xl);
+    font-weight: var(--font-weight-medium);
+    line-height: 1.5;
+  }
+
+  h3 {
+    font-size: var(--text-lg);
+    font-weight: var(--font-weight-medium);
+    line-height: 1.5;
+  }
+
+  h4 {
+    font-size: var(--text-base);
+    font-weight: var(--font-weight-medium);
+    line-height: 1.5;
+  }
+
+  label {
+    font-size: var(--text-base);
+    font-weight: var(--font-weight-medium);
+    line-height: 1.5;
+  }
+
+  button {
+    font-size: var(--text-base);
+    font-weight: var(--font-weight-medium);
+    line-height: 1.5;
+  }
+
+  input {
+    font-size: var(--text-base);
+    font-weight: var(--font-weight-normal);
+    line-height: 1.5;
+  }
+}
