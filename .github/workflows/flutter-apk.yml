@@ -19,7 +19,15 @@ jobs:
         with: { flutter-version: '3.47.0', channel: stable, cache: true }
       - run: flutter pub get
       - run: flutter analyze --no-fatal-infos --no-fatal-warnings
-      # Release APK is signed with the debug key (see android/app/build.gradle.kts) so it installs directly.
+      # Permanent release key from repo secrets (see android/app/build.gradle.kts): every build installs as an update.
+      - name: Release signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          test -n "$KEYSTORE_B64" || { echo "ANDROID_KEYSTORE_B64 secret missing"; exit 1; }
+          echo "$KEYSTORE_B64" | base64 -d > android/app/release.jks
+          printf 'storeFile=release.jks\nstorePassword=%s\nkeyAlias=memobook\nkeyPassword=%s\n' "$KEYSTORE_PASSWORD" "$KEYSTORE_PASSWORD" > android/key.properties
       - run: flutter build apk --release --dart-define=API_URL=https://api.memobook.shop/api
       - uses: actions/upload-artifact@v4
         with:
