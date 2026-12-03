@@ -241,6 +241,16 @@ export function Dashboard() {
             >
               {currentPlanName}
             </span>
+            {/* Android app download (APK uploaded by CI on every passing build on main) */}
+            <a
+              href="/download/memobook.apk"
+              download="MemoBook.apk"
+              className="ml-1 flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border border-ds-primary text-ds-primary hover:bg-ds-primary hover:text-white transition-colors"
+              title="Download the Memo Book Android app"
+            >
+              <span className="material-symbols-outlined text-[14px] leading-none">download</span>
+              App
+            </a>
             <button
               onClick={handleLogout}
               className="ml-1 p-2 rounded-full text-ds-outline hover:bg-ds-surface-container-high transition-colors"

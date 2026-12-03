@@ -46,6 +46,8 @@ services:
         VITE_API_BASE_URL: https://api.memobook.shop/api
     container_name: memobook-web
     restart: unless-stopped
+    volumes:
+      - ./downloads:/usr/share/nginx/html/download:ro   # APK uploaded by CI (bin/receive-apk.sh)
     networks: [platform_internal]
 
 networks:

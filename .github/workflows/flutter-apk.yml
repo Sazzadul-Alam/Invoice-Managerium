@@ -28,8 +28,22 @@ jobs:
           test -n "$KEYSTORE_B64" || { echo "ANDROID_KEYSTORE_B64 secret missing"; exit 1; }
           echo "$KEYSTORE_B64" | base64 -d > android/app/release.jks
           printf 'storeFile=release.jks\nstorePassword=%s\nkeyAlias=memobook\nkeyPassword=%s\n' "$KEYSTORE_PASSWORD" "$KEYSTORE_PASSWORD" > android/key.properties
-      - run: flutter build apk --release --dart-define=API_URL=https://api.memobook.shop/api
+      # build number = run number, so every build is a newer versionCode (installs as an update)
+      - run: flutter build apk --release --build-number=${{ github.run_number }} --dart-define=API_URL=https://api.memobook.shop/api
       - uses: actions/upload-artifact@v4
         with:
           name: memobook-apk
           path: mobile/build/app/outputs/flutter-apk/app-release.apk
+      # Publish to https://memobook.shop/download/memobook.apk (web "App" button). Only main, only after
+      # analyze + build passed. The VPS key is restricted to one forced command (deploy/receive-apk.sh).
+      - name: Publish APK to VPS
+        if: github.ref == 'refs/heads/main'
+        env:
+          VPS_APK_KEY: ${{ secrets.VPS_APK_KEY }}
+        run: |
+          if [ -z "$VPS_APK_KEY" ]; then echo "VPS_APK_KEY secret not set - skipping publish"; exit 0; fi
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_APK_KEY" > ~/.ssh/apk_key && chmod 600 ~/.ssh/apk_key
+          echo "169.58.119.208 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICEXjA7zxHA+F5yHk+DlS9+FAR4ezO/EP14QNk8eMFtv" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/apk_key -o IdentitiesOnly=yes -o BatchMode=yes root@169.58.119.208 < build/app/outputs/flutter-apk/app-release.apk
+          rm -f ~/.ssh/apk_key
