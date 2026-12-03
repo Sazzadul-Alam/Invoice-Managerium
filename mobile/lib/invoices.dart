@@ -28,10 +28,9 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
   Map? editing; // invoice being edited (null = creating)
 
   // history
-  static const pageSize = 20;
   List<Map> invoices = [];
-  bool loadingHistory = false, loadingMore = false, hasMore = false;
-  int page = 1;
+  bool loadingHistory = false;
+  int page = 1, pageSize = 20, totalPages = 1; // web: pages of 20 / 30 / 50
   String statusFilter = 'all', query = '';
   DateTimeRange? range;
   Timer? _debounce;
@@ -47,9 +46,6 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
     tabs.addListener(() {
       if (tabs.index == 1 && !tabs.indexIsChanging) loadHistory();
       setState(() {});
-    });
-    scroll.addListener(() {
-      if (scroll.position.pixels > scroll.position.maxScrollExtent - 200 && hasMore && !loadingMore && !loadingHistory) loadHistory(more: true);
     });
     () async {
       shop = await loadShop();
@@ -166,33 +162,51 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
   }
 
   // ── history ───────────────────────────────────────────────────────────────
-  Future<void> loadHistory({bool more = false}) async {
+  /// Loads one page. Search / filter changes call it without [to], which goes back to page 1.
+  /// Selection is per page, so it is cleared on every load.
+  Future<void> loadHistory({int to = 1}) async {
     if (shop == null) return;
-    final target = more ? page + 1 : 1;
-    setState(() => more ? loadingMore = true : loadingHistory = true);
+    setState(() {
+      loadingHistory = true;
+      selected.clear();
+    });
     try {
       final status = statusFilter == 'all' ? '' : '&status=${Uri.encodeComponent(statusFilter)}';
       final f = DateFormat('yyyy-MM-dd');
       final q = query.trim().isEmpty ? '' : '&search=${Uri.encodeComponent(query.trim())}';
       final dr = range == null ? '' : '&dateFrom=${f.format(range!.start)}&dateTo=${f.format(range!.end)}';
-      final r = await Api.get('/invoice/shop/${shop!['_id']}?page=$target&limit=$pageSize$status$q$dr');
+      final r = await Api.get('/invoice/shop/${shop!['_id']}?page=$to&limit=$pageSize$status$q$dr');
       final list = ((r['invoices'] as List?) ?? []).cast<Map>();
       final total = r['total'] is num ? (r['total'] as num).toInt() : list.length;
-      page = target;
-      hasMore = target * pageSize < total && list.isNotEmpty;
-      if (more) {
-        final ids = invoices.map((i) => i['_id']).toSet();
-        invoices = [...invoices, ...list.where((i) => !ids.contains(i['_id']))];
-      } else {
-        invoices = list;
-        try {
-          stats = (await Api.get('/invoice/shop/${shop!['_id']}/stats'))['stats'] ?? {};
-        } catch (_) {}
-      }
+      invoices = list;
+      page = to;
+      totalPages = total == 0 ? 1 : (total / pageSize).ceil();
+      try {
+        stats = (await Api.get('/invoice/shop/${shop!['_id']}/stats'))['stats'] ?? {};
+      } catch (_) {}
     } catch (e) {
       if (mounted) toast(context, e.toString(), error: true);
     }
-    if (mounted) setState(() { loadingHistory = false; loadingMore = false; });
+    if (mounted) setState(() => loadingHistory = false);
+  }
+
+  void goToPage(int p) {
+    if (scroll.hasClients) scroll.jumpTo(0);
+    loadHistory(to: p);
+  }
+
+  List<Map> get selectedInvoices => invoices.where((i) => selected.contains(i['_id'])).toList();
+
+  Future<void> exportImages(List<Map> invs) async {
+    paper = await PrinterPrefs.paper();
+    if (!mounted) return;
+    toast(context, invs.length == 1 ? 'Preparing image...' : 'Preparing ${invs.length} images...');
+    try {
+      await shareImages(texts(invs), [for (final i in invs) 'Invoice-${i['invoiceNumber']}.png'], paper);
+      if (mounted) setState(selected.clear);
+    } catch (e) {
+      if (mounted) toast(context, e.toString(), error: true);
+    }
   }
 
   String fmtDate(Map inv) => DateFormat('dd MMM yyyy').format(DateTime.tryParse('${inv['invoiceDate'] ?? inv['createdAt']}')?.toLocal() ?? DateTime.now());
@@ -213,8 +227,9 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
     if (!await confirm(context, 'Delete Invoice', 'Are you sure you want to delete invoice #${inv['invoiceNumber']}?', ok: 'Delete', danger: true)) return;
     try {
       await Api.delete('/invoice/shop/${shop!['_id']}/${inv['_id']}');
-      setState(() => invoices.removeWhere((i) => i['_id'] == inv['_id']));
       if (mounted) toast(context, 'Invoice deleted');
+      selected.remove(inv['_id']);
+      loadHistory(to: invoices.length == 1 && page > 1 ? page - 1 : page);
     } catch (e) {
       if (mounted) toast(context, e.toString(), error: true);
     }
@@ -267,6 +282,9 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
           child: SingleChildScrollView(child: Text(texts([inv]).first, style: const TextStyle(fontFamily: 'monospace', fontSize: 11))),
         ),
         actions: [
+          IconButton(tooltip: 'Delete', icon: const Icon(Icons.delete_outline, color: kError), onPressed: () { Navigator.pop(context); deleteInvoice(inv); }),
+          IconButton(tooltip: 'Edit', icon: const Icon(Icons.edit_outlined, color: kPrimary), onPressed: () { Navigator.pop(context); startEdit(inv); }),
+          IconButton(tooltip: 'Export as image', icon: const Icon(Icons.image_outlined, color: kPrimary), onPressed: () { Navigator.pop(context); exportImages([inv]); }),
           TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close')),
           FilledButton.icon(
             onPressed: () { Navigator.pop(context); printDialog([inv]); },
@@ -377,24 +395,17 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
     final list = invoices; // search + date range are applied by the server
     final df = DateFormat('dd MMM');
     final all = invoices.isNotEmpty && selected.length == invoices.length;
-    return Column(children: [
-      if (selecting)
-        Container(
-          color: kSecContainer,
-          child: Row(children: [
-            IconButton(icon: const Icon(Icons.close), onPressed: () => setState(selected.clear)),
-            Expanded(child: Text('${selected.length} selected')),
-            TextButton(
-              onPressed: () => setState(() => all ? selected.clear() : selected.addAll(invoices.map((i) => '${i['_id']}'))),
-              child: Text(all ? 'Unselect all' : 'Select all'),
-            ),
-            TextButton.icon(onPressed: () => printDialog(invoices.where((i) => selected.contains(i['_id'])).toList()), icon: const Icon(Icons.print), label: const Text('Print')),
-          ]),
-        ),
+    // Android back leaves selection mode first.
+    return PopScope(
+      canPop: !selecting,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) setState(selected.clear);
+      },
+      child: Column(children: [
       Expanded(
         child: RefreshIndicator(
           color: kPrimary,
-          onRefresh: () => loadHistory(),
+          onRefresh: () => loadHistory(to: page),
           child: ListView(controller: scroll, physics: const AlwaysScrollableScrollPhysics(), padding: const EdgeInsets.all(16), children: [
             Row(children: [
               for (final s in [('Total', stats['total']), ('Paid', stats['paid']), ('Issued', stats['issued']), ('Revenue', stats['revenue'])])
@@ -447,12 +458,64 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
             if (loadingHistory) const Padding(padding: EdgeInsets.all(30), child: Center(child: CircularProgressIndicator(color: kPrimary))),
             if (!loadingHistory && list.isEmpty) const Padding(padding: EdgeInsets.all(30), child: Center(child: Text('No invoices found', style: TextStyle(color: kOutline)))),
             for (final inv in list) historyCard(inv),
-            if (loadingMore) const Center(child: Padding(padding: EdgeInsets.all(12), child: CircularProgressIndicator(color: kPrimary))),
+            if (!loadingHistory && (list.isNotEmpty || totalPages > 1)) pager(),
           ]),
         ),
       ),
-    ]);
+      if (selecting) selectionBar(all),
+    ]),
+    );
   }
+
+  Widget pager() => Column(children: [
+        const SizedBox(height: 4),
+        Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+          const Text('Per page', style: TextStyle(color: kOutline)),
+          for (final n in [20, 30, 50])
+            Padding(
+              padding: const EdgeInsets.only(left: 6),
+              child: ChoiceChip(
+                label: Text('$n'),
+                showCheckmark: false,
+                selected: pageSize == n,
+                onSelected: (_) {
+                  pageSize = n;
+                  goToPage(1);
+                },
+              ),
+            ),
+        ]),
+        if (totalPages > 1)
+          Row(children: [
+            TextButton.icon(onPressed: page > 1 ? () => goToPage(page - 1) : null, icon: const Icon(Icons.chevron_left), label: const Text('Prev')),
+            Expanded(child: Text('Page $page of $totalPages', textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w700))),
+            TextButton.icon(
+              onPressed: page < totalPages ? () => goToPage(page + 1) : null,
+              iconAlignment: IconAlignment.end,
+              icon: const Icon(Icons.chevron_right),
+              label: const Text('Next'),
+            ),
+          ]),
+      ]);
+
+  Widget selectionBar(bool all) => Material(
+        color: kSecContainer,
+        elevation: 8,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+          child: Row(children: [
+            IconButton(tooltip: 'Clear selection', icon: const Icon(Icons.close), onPressed: () => setState(selected.clear)),
+            Expanded(child: Text('${selected.length} selected', style: const TextStyle(fontWeight: FontWeight.w700))),
+            IconButton(
+              tooltip: all ? 'Unselect all' : 'Select all',
+              icon: Icon(all ? Icons.deselect : Icons.select_all, color: kPrimary),
+              onPressed: () => setState(() => all ? selected.clear() : selected.addAll(invoices.map((i) => '${i['_id']}'))),
+            ),
+            IconButton(tooltip: 'Export as images', icon: const Icon(Icons.download, color: kPrimary), onPressed: () => exportImages(selectedInvoices)),
+            IconButton.filled(tooltip: 'Print selected', icon: const Icon(Icons.print), onPressed: () => printDialog(selectedInvoices)),
+          ]),
+        ),
+      );
 
   Widget historyCard(Map inv) {
     final st = '${inv['status']}';
@@ -480,11 +543,13 @@ class _InvoicesTabState extends State<InvoicesTab> with SingleTickerProviderStat
               if (v == 'delete') deleteInvoice(inv);
               if (v == 'view') preview(inv);
               if (v == 'edit') startEdit(inv);
+              if (v == 'image') exportImages([inv]);
             },
             itemBuilder: (_) => [
               const PopupMenuItem(value: 'view', child: Text('Preview')),
               const PopupMenuItem(value: 'edit', child: Text('Edit')),
               const PopupMenuItem(value: 'print', child: Text('Print / PDF')),
+              const PopupMenuItem(value: 'image', child: Text('Export as image')),
               if (st != 'paid') const PopupMenuItem(value: 'paid', child: Text('Mark as Paid')),
               const PopupMenuItem(value: 'delete', child: Text('Delete', style: TextStyle(color: kError))),
             ],

@@ -5,6 +5,7 @@ import 'package:pdf/widgets.dart' as pw;
 import 'package:permission_handler/permission_handler.dart';
 import 'package:print_bluetooth_thermal/print_bluetooth_thermal.dart';
 import 'package:printing/printing.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class Printer {
@@ -148,11 +149,16 @@ Future<void> printBluetooth(List<String> texts) async {
 Future<Uint8List> receiptPdf(List<String> texts, String paper) async {
   final doc = pw.Document();
   final width = (paper == '58mm' ? 58.0 : 80.0) * PdfPageFormat.mm;
-  final fmt = PdfPageFormat(width, double.infinity, marginAll: 4 * PdfPageFormat.mm);
+  final fmt = PdfPageFormat(width, double.infinity, marginAll: 0);
   for (final t in texts) {
     doc.addPage(pw.Page(
       pageFormat: fmt,
-      build: (_) => pw.Text(t, style: pw.TextStyle(font: pw.Font.courier(), fontSize: paper == '58mm' ? 6.2 : 7.4)),
+      build: (_) => pw.Container(
+        width: width,
+        color: PdfColors.white,
+        padding: const pw.EdgeInsets.all(4 * PdfPageFormat.mm),
+        child: pw.Text(t, style: pw.TextStyle(font: pw.Font.courier(), fontSize: paper == '58mm' ? 6.2 : 7.4)),
+      ),
     ));
   }
   return doc.save();
@@ -160,6 +166,16 @@ Future<Uint8List> receiptPdf(List<String> texts, String paper) async {
 
 Future<void> sharePdf(List<String> texts, String paper, String name) async =>
     Printing.sharePdf(bytes: await receiptPdf(texts, paper), filename: name);
+
+/// One PNG per invoice, handed to the Android share sheet (save, WhatsApp, Drive...).
+Future<void> shareImages(List<String> texts, List<String> names, String paper) async {
+  final files = <XFile>[];
+  for (final t in texts) {
+    final page = await Printing.raster(await receiptPdf([t], paper), dpi: 300).first;
+    files.add(XFile.fromData(await page.toPng(), mimeType: 'image/png'));
+  }
+  await SharePlus.instance.share(ShareParams(files: files, fileNameOverrides: names));
+}
 
 Future<void> systemPrint(List<String> texts, String paper, String name) async =>
     Printing.layoutPdf(name: name, onLayout: (_) => receiptPdf(texts, paper));
